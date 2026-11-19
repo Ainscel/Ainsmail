@@ -110,6 +110,11 @@ class MailLocalStore(
         if (path.isBlank()) null else bodies.readMarkdown(path)
     }
 
+    suspend fun readHtml(id: String): StoredHtml? = withContext(io) {
+        val path = dao.findHeader(id)?.bodyRelativePath.orEmpty()
+        if (path.isBlank()) null else bodies.readHtml(path)
+    }
+
     /**
      * 文件丢了或读不出来时清掉处理标记，让管道重新拉这一封。
      * 删目录失败只记日志，标记仍然清掉。

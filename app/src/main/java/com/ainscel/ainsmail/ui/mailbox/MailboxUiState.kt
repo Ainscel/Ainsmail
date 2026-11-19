@@ -107,7 +107,19 @@ sealed interface DetailReading {
     data object Waiting : DetailReading
     data object Failed : DetailReading
     data class Markdown(val text: String) : DetailReading
+    /** 正文用已经载好的那一槽。槽号在 [MailDetailUi.frontSlot]。 */
+    data object Html : DetailReading
 }
+
+enum class ReaderHintKind {
+    OriginalFailed,
+    ImagesFailed,
+}
+
+data class ReaderHint(
+    val kind: ReaderHintKind,
+    val id: Long,
+)
 
 @Immutable
 data class MailDetailUi(
@@ -115,6 +127,11 @@ data class MailDetailUi(
     val fromName: String,
     val metaLine: String,
     val reading: DetailReading,
+    val originalBusy: Boolean = false,
+    val showImages: Boolean = false,
+    val imagesBusy: Boolean = false,
+    /** 正在显示的 WebView 槽。Markdown 时仍可能留着上一槽，界面按 [reading] 决定画不画。 */
+    val frontSlot: Int? = null,
 )
 
 sealed interface MailboxIntent {

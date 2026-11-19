@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ainscel.ainsmail.data.mail.BodyAttempt
+import com.ainscel.ainsmail.data.mail.StoredHtml
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.model.AccountBadgeStyle
@@ -20,6 +21,7 @@ import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.AccountDirectory
+import com.ainscel.ainsmail.ui.detail.ReadingGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -50,6 +52,8 @@ class BodyWash(
     val stop: () -> Unit,
     val prioritize: suspend (String) -> BodyAttempt,
     val readMarkdown: suspend (String) -> String?,
+    val readHtml: suspend (String) -> StoredHtml?,
+    val reloadImages: suspend (String) -> BodyAttempt,
     val invalidateBody: suspend (String) -> Unit,
 )
 
@@ -114,6 +118,15 @@ class MailboxViewModel(
     private var openJob: Job? = null
     private var openedId by mutableStateOf<String?>(null)
     private var openedReading by mutableStateOf<DetailReading>(DetailReading.Waiting)
+    private val gate = ReadingGate()
+    private var markdownText: String? = null
+    private var bodyPhase = BodyPhase.Waiting
+    private var imagesKnown = false
+    private var imagesAllowed = false
+    private var imagesBusy = false
+    private var cachedHtmlId: String? = null
+    private var cachedHtml: StoredHtml? = null
+    private var reader by mutableStateOf(ReaderChrome())
     /** 上一轮保活退出并关掉连接之后，下一轮才开始。 */
     private val watchLock = Mutex()
 
@@ -156,6 +169,13 @@ class MailboxViewModel(
         private set
 
     var reauthAccountIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** 空闲窗口靠它醒来。建好一槽、换了待载的信、或一份载完，都会加一。 */
+    var webRevision by mutableIntStateOf(0)
+        private set
+
+    var readerHint by mutableStateOf<ReaderHint?>(null)
         private set
 
     /** 正文只订阅信件本身的变化，筛选和多选不带动正文重组。 */
@@ -215,23 +235,156 @@ class MailboxViewModel(
      */
     fun detail(id: String): MailDetailUi? {
         contentEpoch
+        val chrome = reader
         val structural = session.detailOf(id, System.currentTimeMillis(), weekDateStyle) ?: return null
         if (showingSamples) return structural
-        val reading = if (openedId == id) openedReading else DetailReading.Waiting
-        return structural.copy(reading = reading)
+        if (openedId != id) return structural.copy(reading = DetailReading.Waiting)
+        return structural.copy(
+            reading = openedReading,
+            originalBusy = chrome.originalBusy,
+            showImages = chrome.showImages,
+            imagesBusy = chrome.imagesBusy,
+            frontSlot = chrome.frontSlot,
+        )
     }
 
     /**
      * 打开一封真信。已经洗好就读 Markdown；还没有就把这一封插到队首。
      * 这一轮失败就停在失败文案上，过一会儿再试。登录过期则等到重新登录。
+     * 槽里已经有这封时直接用 WebView，否则先钉在 Markdown。
      */
     fun onMailOpened(id: String) {
         if (showingSamples) return
-        if (openedId == id && (openJob?.isActive == true || openedReading is DetailReading.Markdown)) return
+        if (openedId == id) {
+            if (openJob?.isActive == true || bodyPhase != BodyPhase.Waiting) return
+            openJob = viewModelScope.launch { loadOpenedBody(id) }
+            return
+        }
         openedId = id
-        openedReading = DetailReading.Waiting
+        bodyPhase = BodyPhase.Waiting
+        markdownText = null
+        imagesKnown = false
+        imagesAllowed = false
+        imagesBusy = false
+        cachedHtml = null
+        cachedHtmlId = null
+        gate.onOpen(id)
+        syncReader()
+        if (gate.pendingMailId != null) webRevision++
         openJob?.cancel()
         openJob = viewModelScope.launch { loadOpenedBody(id) }
+    }
+
+    /** 样例信没有 HTML。真信能显示就换上，否则按钮进入进行中，等空闲再载。 */
+    fun requestOriginal(id: String) {
+        if (showingSamples || openedId != id) {
+            readerHint = ReaderHint(ReaderHintKind.OriginalFailed, System.nanoTime())
+            return
+        }
+        when (gate.requestOriginal()) {
+            ReadingGate.Original.Ignored -> Unit
+            ReadingGate.Original.Shown -> syncReader()
+            ReadingGate.Original.Busy -> {
+                syncReader()
+                webRevision++
+            }
+        }
+    }
+
+    /** 强制重洗这一封。正在用 WebView 看时，等空闲再载进隐藏槽。 */
+    fun requestImages(id: String) {
+        if (showingSamples || openedId != id || imagesBusy || !imagesKnown || imagesAllowed) return
+        imagesBusy = true
+        syncReader()
+        viewModelScope.launch {
+            val attempt = try {
+                bodyWash.reloadImages(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailBody", "images id=$id ${error.javaClass.simpleName}")
+                BodyAttempt.Failed
+            }
+            if (openedId != id) return@launch
+            imagesBusy = false
+            if (attempt != BodyAttempt.Saved) {
+                readerHint = ReaderHint(ReaderHintKind.ImagesFailed, System.nanoTime())
+                syncReader()
+                return@launch
+            }
+            val html = try {
+                bodyWash.readHtml(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailBody", "html id=$id ${error.javaClass.simpleName}")
+                null
+            }
+            if (openedId != id) return@launch
+            noteHtml(id, html)
+            if (html?.allowsImages == true) gate.onImagesReady(id)
+            syncReader()
+            if (gate.pendingMailId != null) webRevision++
+        }
+    }
+
+    fun consumeReaderHint() {
+        readerHint = null
+    }
+
+    fun cachedHtml(id: String): StoredHtml? = if (cachedHtmlId == id) cachedHtml else null
+
+    fun rememberHtml(id: String, html: StoredHtml) {
+        noteHtml(id, html)
+        syncReader()
+    }
+
+    fun isBodyFailed(): Boolean = openedId != null && bodyPhase == BodyPhase.Failed
+
+    fun isBodyReady(): Boolean = openedId != null && bodyPhase == BodyPhase.Ready
+
+    /** 空闲窗口问下一件。隐藏槽里已经是这封时会直接换上，不再载。 */
+    fun nextIdleAction(): ReadingGate.Action? {
+        val before = gate.frontSlot
+        val action = gate.nextAction()
+        if (gate.frontSlot != before) syncReader()
+        return action
+    }
+
+    fun onSlotCreated(slot: Int) {
+        gate.onCreateSucceeded(slot)
+        webRevision++
+    }
+
+    fun beginWebLoad(slot: Int, ticket: Int): Boolean = gate.onLoadStarted(slot, ticket)
+
+    fun onWebLoadFinished(slot: Int, mailId: String, ok: Boolean) {
+        when (gate.onLoadFinished(slot, mailId, ok)) {
+            ReadingGate.LoadResult.Shown -> syncReader()
+            ReadingGate.LoadResult.OriginalFailed -> {
+                readerHint = ReaderHint(ReaderHintKind.OriginalFailed, System.nanoTime())
+                syncReader()
+            }
+            ReadingGate.LoadResult.Ignored -> {
+                syncReader()
+                if (ok && gate.pendingMailId != null) webRevision++
+            }
+        }
+    }
+
+    /** 票号过期，下一轮空闲再看最新一封。 */
+    fun retryWebIdle() {
+        webRevision++
+    }
+
+    /** 两份一起释放。正开着的那封回到 Markdown，重建后也不自动换上。 */
+    fun onWebReleased() {
+        gate.onReleased()
+        if (openedReading is DetailReading.Html) {
+            openedReading = markdownText?.let { DetailReading.Markdown(it) } ?: DetailReading.Waiting
+        }
+        syncReader()
+        webRevision++
     }
 
     private suspend fun loadOpenedBody(id: String) {
@@ -244,16 +397,19 @@ class MailboxViewModel(
                     BodyAttempt.Saved -> forceWash = false
                     BodyAttempt.Failed -> {
                         if (openedId != id) return
-                        openedReading = DetailReading.Failed
+                        bodyPhase = BodyPhase.Failed
+                        syncReader()
                         delay(BODY_RETRY_MS)
                         continue
                     }
                     BodyAttempt.NeedsReauth -> {
                         if (openedId != id) return
-                        openedReading = DetailReading.Failed
+                        bodyPhase = BodyPhase.Failed
+                        syncReader()
                         waitUntilLoginFresh(mail.accountId)
                         if (openedId != id) return
-                        openedReading = DetailReading.Waiting
+                        bodyPhase = BodyPhase.Waiting
+                        syncReader()
                         continue
                     }
                 }
@@ -267,13 +423,26 @@ class MailboxViewModel(
                 Log.w("AinsmailBody", "read id=$id ${error.javaClass.simpleName}")
                 null
             }
+            val html = try {
+                bodyWash.readHtml(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailBody", "html id=$id ${error.javaClass.simpleName}")
+                null
+            }
             if (openedId != id) return
             if (text != null) {
-                openedReading = DetailReading.Markdown(text)
+                noteHtml(id, html)
+                bodyPhase = BodyPhase.Ready
+                markdownText = text
+                syncReader()
+                if (gate.pendingMailId == id && html != null) webRevision++
                 return
             }
             readMisses++
-            openedReading = DetailReading.Failed
+            bodyPhase = BodyPhase.Failed
+            syncReader()
             forceWash = true
             val cleared = try {
                 bodyWash.invalidateBody(id)
@@ -303,6 +472,29 @@ class MailboxViewModel(
         return withTimeoutOrNull(timeoutMs) {
             snapshotFlow { accountId in reauthAccountIds }.first { it }
         } != null
+    }
+
+    private fun noteHtml(id: String, html: StoredHtml?) {
+        if (openedId != id) return
+        cachedHtmlId = id
+        cachedHtml = html
+        imagesKnown = html != null
+        imagesAllowed = html?.allowsImages == true
+    }
+
+    private fun syncReader() {
+        openedReading = when {
+            gate.showingHtml -> DetailReading.Html
+            bodyPhase == BodyPhase.Failed -> DetailReading.Failed
+            markdownText != null -> DetailReading.Markdown(markdownText!!)
+            else -> DetailReading.Waiting
+        }
+        reader = ReaderChrome(
+            originalBusy = gate.isOriginalBusy,
+            showImages = imagesKnown && !imagesAllowed && bodyPhase == BodyPhase.Ready,
+            imagesBusy = imagesBusy,
+            frontSlot = gate.frontSlot,
+        )
     }
 
     /** 在组合里调用。和 [detail] 用同一次订阅。 */
@@ -509,6 +701,15 @@ class MailboxViewModel(
         if (contentChanged) contentEpoch++
         if (placeChanged && !showingSamples) restartWatch()
     }
+
+    private enum class BodyPhase { Waiting, Failed, Ready }
+
+    private data class ReaderChrome(
+        val originalBusy: Boolean = false,
+        val showImages: Boolean = false,
+        val imagesBusy: Boolean = false,
+        val frontSlot: Int? = null,
+    )
 
     companion object {
         private const val BODY_RETRY_MS = 10_000L

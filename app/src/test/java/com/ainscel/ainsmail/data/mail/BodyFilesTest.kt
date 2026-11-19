@@ -24,12 +24,23 @@ class BodyFilesTest {
         files.write(relative, "<p>旧</p>", "旧")
         files.write(relative, "<p>新</p>", "新正文")
         assertEquals("新正文", files.readMarkdown(relative))
-        assertEquals("<p>新</p>", File(root, "$relative/$BODY_HTML_NAME").readText())
+        assertEquals("<p>新</p>", files.readHtml(relative)?.html)
+        assertFalse(files.readHtml(relative)?.allowsImages == true)
         assertFalse(File(root, "$relative.staging").exists())
         assertFalse(File(root, "$relative.backup").exists())
         files.deleteAccount("account-1")
         assertNull(files.readMarkdown(relative))
         assertFalse(File(root, "mail/account-1").exists())
+    }
+
+    @Test
+    fun imageTagMarksRemoteImagesAllowed() {
+        val root = newRoot()
+        val files = BodyFiles(root)
+        val relative = bodyRelativeDir("account-1", "Inbox", "account-1:Inbox:3")
+        files.write(relative, "<p>图</p><img alt=\"图\" src=\"https://cdn.example/a.png\">", "图")
+        assertEquals(true, files.readHtml(relative)?.allowsImages)
+        assertFalse(htmlAllowsImages("文字里写了 &lt;img&gt;"))
     }
 
     @Test

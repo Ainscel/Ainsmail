@@ -7,11 +7,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.res.stringResource
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.ui.mailbox.Notice
+import com.ainscel.ainsmail.ui.mailbox.ReaderHint
+import com.ainscel.ainsmail.ui.mailbox.ReaderHintKind
 
 /** 本期还没有行为的入口。只在界面上说明，不进邮箱归约。 */
 enum class UnavailableKind {
     Group,
-    OriginalLayout,
     Edit,
 }
 
@@ -69,6 +70,25 @@ internal fun UnavailableHintEffect(
 @Composable
 private fun UnavailableHint.text(): String = when (kind) {
     UnavailableKind.Group -> stringResource(R.string.account_add_group_pending)
-    UnavailableKind.OriginalLayout -> stringResource(R.string.detail_original_pending)
     UnavailableKind.Edit -> stringResource(R.string.detail_edit_pending)
+}
+
+@Composable
+internal fun ReaderHintEffect(
+    hint: ReaderHint?,
+    hostState: SnackbarHostState,
+    onConsumed: () -> Unit,
+) {
+    val message = hint?.text()
+    LaunchedEffect(hint?.id) {
+        val text = message ?: return@LaunchedEffect
+        hostState.showSnackbar(text)
+        onConsumed()
+    }
+}
+
+@Composable
+private fun ReaderHint.text(): String = when (kind) {
+    ReaderHintKind.OriginalFailed -> stringResource(R.string.detail_original_failed)
+    ReaderHintKind.ImagesFailed -> stringResource(R.string.detail_images_failed)
 }

@@ -5,6 +5,9 @@ import java.io.File
 const val BODY_HTML_NAME = "body.html"
 const val BODY_MARKDOWN_NAME = "body.md"
 
+/** 读出来的安全 HTML。有没有 img 标签决定阅读页要不要提供加载图片。 */
+data class StoredHtml(val html: String, val allowsImages: Boolean)
+
 /** 邮件 id 含冒号。目录名换成下划线，真正路径以库里记下的为准。 */
 fun bodyRelativeDir(accountId: String, folder: String, mailId: String): String {
     val safeId = mailId.replace(':', '_')
@@ -45,6 +48,13 @@ class BodyFiles(private val filesDir: File) {
         return file.readText()
     }
 
+    fun readHtml(relativeDir: String): StoredHtml? {
+        val file = File(directory(relativeDir), BODY_HTML_NAME)
+        if (!file.isFile) return null
+        val html = file.readText()
+        return StoredHtml(html, htmlAllowsImages(html))
+    }
+
     fun deleteAccount(accountId: String) {
         if (!safeSegment(accountId)) return
         File(filesDir, "mail/$accountId").deleteRecursively()
@@ -66,6 +76,19 @@ class BodyFiles(private val filesDir: File) {
         }
         return File(filesDir, relativeDir)
     }
+}
+
+/** 只认真正的 img 标签。正文里的「<img」字样会被转义，不会命中。 */
+internal fun htmlAllowsImages(html: String): Boolean {
+    var index = 0
+    while (index < html.length) {
+        val found = html.indexOf("<img", index, ignoreCase = true)
+        if (found < 0) return false
+        val next = html.getOrNull(found + 4)
+        if (next == null || next.isWhitespace() || next == '/' || next == '>') return true
+        index = found + 4
+    }
+    return false
 }
 
 private fun safeSegment(value: String): Boolean {

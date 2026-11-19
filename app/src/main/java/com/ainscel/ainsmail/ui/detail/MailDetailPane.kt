@@ -1,10 +1,13 @@
 package com.ainscel.ainsmail.ui.detail
 
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -16,10 +19,15 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.ui.mailbox.DetailReading
 import com.ainscel.ainsmail.ui.mailbox.MailDetailUi
@@ -35,7 +43,10 @@ private val DetailActionGap = 8.dp
 @Composable
 fun MailDetailPane(
     detail: MailDetailUi?,
+    webHost: MailWebHost,
+    webRevision: Int,
     onOriginalLayout: () -> Unit,
+    onImages: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
@@ -45,7 +56,6 @@ fun MailDetailPane(
         if (detail == null) {
             Box(
                 Modifier
-                    .holdWidthUntilSettled()
                     .fillMaxSize()
                     .padding(horizontal = 20.dp, vertical = 16.dp),
             ) {
@@ -56,16 +66,16 @@ fun MailDetailPane(
             }
             return@Box
         }
-        // 只让正文文字进入选择。右下角按钮和全屏按钮在这层外面，长按它们不会出复制菜单。
-        SelectionContainer(Modifier.fillMaxSize()) {
-            Column(
-                Modifier
-                    .holdWidthUntilSettled()
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-            ) {
-                Column(Modifier.padding(end = if (fullscreen != null) MailCapsuleHeight else 0.dp)) {
+        val showHtml = detail.reading is DetailReading.Html
+        Column(Modifier.fillMaxSize()) {
+            SelectionContainer(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(
+                        start = 20.dp,
+                        end = 20.dp + if (fullscreen != null) MailCapsuleHeight else 0.dp,
+                        top = 16.dp,
+                    ),
+                ) {
                     Text(text = detail.subject, style = MaterialTheme.typography.headlineSmall)
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -78,27 +88,48 @@ fun MailDetailPane(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.height(16.dp))
-                when (val reading = detail.reading) {
-                    DetailReading.Waiting -> Text(
-                        text = stringResource(R.string.detail_body_waiting),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    DetailReading.Failed -> Text(
-                        text = stringResource(R.string.detail_body_failed),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    is DetailReading.Markdown -> Text(
-                        text = reading.text,
-                        style = MaterialTheme.typography.bodyLarge,
+            }
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(top = 16.dp),
+            ) {
+                // 两份都按正文区的宽度测量。正在载的那份不画出来，载完再提到前面。
+                Box(Modifier.fillMaxSize().holdWidthUntilSettled()) {
+                    WebSlots(
+                        webHost = webHost,
+                        webRevision = webRevision,
+                        frontSlot = detail.frontSlot,
+                        visible = showHtml,
                     )
                 }
-                // 给右下角三颗圆形按钮留出空档，正文滚到底时不会被挡住。
-                Spacer(
-                    Modifier.height(MailCapsuleHeight * 3 + DetailActionGap * 2 + MailChromeInset + 8.dp),
-                )
+                if (!showHtml) {
+                    SelectionContainer(Modifier.fillMaxSize()) {
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp),
+                        ) {
+                            when (val reading = detail.reading) {
+                                DetailReading.Waiting -> Text(
+                                    text = stringResource(R.string.detail_body_waiting),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                DetailReading.Failed -> Text(
+                                    text = stringResource(R.string.detail_body_failed),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                is DetailReading.Markdown -> ReadingMarkdownText(reading.text)
+                                DetailReading.Html -> Unit
+                            }
+                            Spacer(Modifier.height(actionClearance(detail)))
+                        }
+                    }
+                }
             }
         }
         SplitFullscreenButton(
@@ -106,7 +137,7 @@ fun MailDetailPane(
                 .align(Alignment.TopEnd)
                 .padding(top = MailChromeInset, end = MailChromeInset),
         )
-        // 从下往上是编辑、删除、按原版式查看。最底下那颗和列表分类胶囊处于同一高度。
+        // 从下往上是编辑、删除、按原版式查看，图片在原版式之上。最底下那颗和列表分类胶囊处于同一高度。
         Column(
             Modifier
                 .align(Alignment.BottomEnd)
@@ -114,11 +145,22 @@ fun MailDetailPane(
             verticalArrangement = Arrangement.spacedBy(DetailActionGap),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            MailRoundButton(
-                icon = MailIcons.OpenInNew,
-                description = stringResource(R.string.detail_original),
-                onClick = onOriginalLayout,
-            )
+            if (detail.showImages) {
+                MailRoundButton(
+                    icon = MailIcons.Image,
+                    description = stringResource(R.string.detail_images),
+                    onClick = onImages,
+                    busy = detail.imagesBusy,
+                )
+            }
+            if (detail.reading is DetailReading.Markdown) {
+                MailRoundButton(
+                    icon = MailIcons.OpenInNew,
+                    description = stringResource(R.string.detail_original),
+                    onClick = onOriginalLayout,
+                    busy = detail.originalBusy,
+                )
+            }
             MailRoundButton(
                 icon = Icons.Filled.Delete,
                 description = stringResource(R.string.list_delete),
@@ -131,6 +173,49 @@ fun MailDetailPane(
             )
         }
     }
+}
+
+@Composable
+private fun WebSlots(
+    webHost: MailWebHost,
+    webRevision: Int,
+    frontSlot: Int?,
+    visible: Boolean,
+) {
+    for (slot in 0..1) {
+        val web = webHost.viewOrNull(slot) ?: continue
+        val front = visible && slot == frontSlot
+        key(slot) {
+            AndroidView(
+                factory = {
+                    (web.parent as? ViewGroup)?.removeView(web)
+                    web.layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    web
+                },
+                update = { view ->
+                    // 读一次修订号，新建的那一槽才会进入组合。不按它拆掉已经挂上的实例。
+                    if (view.tag != webRevision) view.tag = webRevision
+                },
+                onRelease = { view ->
+                    (view.parent as? ViewGroup)?.removeView(view)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (front) 1f else 0f)
+                    .graphicsLayer { alpha = if (front) 1f else 0f },
+            )
+        }
+    }
+}
+
+private fun actionClearance(detail: MailDetailUi): Dp {
+    var count = 2
+    if (detail.reading is DetailReading.Markdown) count++
+    if (detail.showImages) count++
+    return MailCapsuleHeight * count + DetailActionGap * (count - 1) + MailChromeInset + 8.dp
 }
 
 @Composable

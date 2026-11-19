@@ -39,8 +39,8 @@ class MailBodyPipeline(
     private val io: CoroutineDispatcher,
 ) {
     private val queueLock = Mutex()
-    private val priority = ArrayDeque<String>()
-    private val waiters = HashMap<String, MutableList<CompletableDeferred<BodyAttempt>>>()
+    private val priority = ArrayDeque<WashTask>()
+    private val waiters = ArrayList<Waiter>()
     private val failures = HashMap<String, Failure>()
     private val accountHold = HashMap<String, Long>()
     private val reauthSent = HashSet<String>()
@@ -100,22 +100,25 @@ class MailBodyPipeline(
      * 插到队首并等这一轮结束。不看后台退避，打开的信可以立刻重试。
      * 调用方取消时不再占用名额，进行中的那一封仍会写完。
      */
-    suspend fun prioritizeAndAwait(id: String): BodyAttempt {
+    suspend fun prioritizeAndAwait(id: String): BodyAttempt =
+        enqueue(WashTask(id, force = false, loadRemoteImages = false))
+
+    /** 再拉一次正文，并按打开图片的参数覆盖已经写好的文件。失败时原文件还在。 */
+    suspend fun reloadImages(id: String): BodyAttempt =
+        enqueue(WashTask(id, force = true, loadRemoteImages = true))
+
+    private suspend fun enqueue(task: WashTask): BodyAttempt {
         val deferred = CompletableDeferred<BodyAttempt>()
         queueLock.withLock {
-            priority.remove(id)
-            priority.addFirst(id)
-            waiters.getOrPut(id) { ArrayList(1) }.add(deferred)
+            priority.removeAll { it == task }
+            priority.addFirst(task)
+            waiters.add(Waiter(task, deferred))
         }
         wake.trySend(Unit)
         try {
             return deferred.await()
         } finally {
-            queueLock.withLock {
-                val pending = waiters[id] ?: return@withLock
-                pending.remove(deferred)
-                if (pending.isEmpty()) waiters.remove(id)
-            }
+            queueLock.withLock { waiters.removeAll { it.deferred === deferred } }
         }
     }
 
@@ -126,35 +129,35 @@ class MailBodyPipeline(
                 wake.receive()
                 continue
             }
-            val id = nextId()
-            if (id == null) {
+            val task = nextTask()
+            if (task == null) {
                 withTimeoutOrNull(IDLE_WAIT_MS) { wake.receive() }
                 continue
             }
             var attempt: BodyAttempt = BodyAttempt.Failed
             try {
-                attempt = wash(id)
+                attempt = wash(task)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.w(TAG, "wash id=$id ${error.javaClass.simpleName}")
+                Log.w(TAG, "wash id=${task.id} ${error.javaClass.simpleName}")
                 closeConnection()
-                noteFailure(id)
+                noteFailure(task.id)
                 attempt = BodyAttempt.Failed
             } finally {
-                withContext(NonCancellable) { settle(id, attempt) }
+                withContext(NonCancellable) { settle(task, attempt) }
             }
         }
     }
 
-    private suspend fun nextId(): String? {
+    private suspend fun nextTask(): WashTask? {
         val preferred = queueLock.withLock {
             if (priority.isEmpty()) null else priority.removeFirst()
         }
         if (preferred != null) return preferred
         val now = System.currentTimeMillis()
         for (id in store.unprocessedIds()) {
-            if (ready(id, now)) return id
+            if (ready(id, now)) return WashTask(id, force = false, loadRemoteImages = false)
         }
         return null
     }
@@ -166,9 +169,10 @@ class MailBodyPipeline(
         return failure.nextAt <= now
     }
 
-    private suspend fun wash(id: String): BodyAttempt {
+    private suspend fun wash(task: WashTask): BodyAttempt {
+        val id = task.id
         val header = store.findHeader(id) ?: return BodyAttempt.Failed
-        if (header.bodyProcessedAt != null) {
+        if (!task.force && header.bodyProcessedAt != null) {
             failures.remove(id)
             return BodyAttempt.Saved
         }
@@ -206,7 +210,10 @@ class MailBodyPipeline(
                 BodyAttempt.Failed
             }
             TextBodyFetch.Missing -> finish(id, prepareMailBody(html = null, plain = null))
-            is TextBodyFetch.Found -> finish(id, prepareMailBody(fetched.html, fetched.plain))
+            is TextBodyFetch.Found -> finish(
+                id,
+                prepareMailBody(fetched.html, fetched.plain, task.loadRemoteImages),
+            )
         }
     }
 
@@ -250,18 +257,22 @@ class MailBodyPipeline(
         }
     }
 
-    private suspend fun settle(id: String, attempt: BodyAttempt) {
-        val pending = queueLock.withLock { waiters.remove(id).orEmpty() }
-        for (waiter in pending) waiter.complete(attempt)
+    private suspend fun settle(task: WashTask, attempt: BodyAttempt) {
+        val pending = queueLock.withLock {
+            val matched = waiters.filter { it.task == task }
+            waiters.removeAll(matched)
+            matched
+        }
+        for (waiter in pending) waiter.deferred.complete(attempt)
     }
 
     private suspend fun settleAll(attempt: BodyAttempt) {
         val pending = queueLock.withLock {
-            val all = waiters.values.flatten()
+            val all = waiters.toList()
             waiters.clear()
             all
         }
-        for (waiter in pending) waiter.complete(attempt)
+        for (waiter in pending) waiter.deferred.complete(attempt)
     }
 
     private fun noteFailure(id: String) {
@@ -295,6 +306,17 @@ class MailBodyPipeline(
         data object Reauth : Link
         data object Failed : Link
     }
+
+    private data class WashTask(
+        val id: String,
+        val force: Boolean,
+        val loadRemoteImages: Boolean,
+    )
+
+    private data class Waiter(
+        val task: WashTask,
+        val deferred: CompletableDeferred<BodyAttempt>,
+    )
 
     private data class Failure(val count: Int, val nextAt: Long)
 
