@@ -426,3 +426,10 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 文本只按流读到字数上限，并限制嵌套深度。连接显式开启分块拉取。清洗同一棵文档树生成 HTML 和 Markdown，父节点同色的藏词也会去掉。
 - `var attempt = BodyAttempt.Failed` 会被推断成单独的失败类型，改成显式的 `BodyAttempt`。本机解析不了 Maven，这里没能跑成 Gradle 编译。
 
+## 2026-11-20 00:40
+
+收掉运行时的两条警告。
+
+- 中文路径仍要 `android.overridePathCheck`。在 `gradle.properties` 里消掉这条实验选项提示。
+- `SettingsSection.label` 的 `@StringRes` 明确标在构造参数和读取处，避免注解默认目标变化的警告。
+
