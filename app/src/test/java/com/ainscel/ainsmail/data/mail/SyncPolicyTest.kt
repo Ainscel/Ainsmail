@@ -76,6 +76,17 @@ class SyncPolicyTest {
     }
 
     @Test
+    fun missingMessageIdStillUsesHeaderFallback() {
+        val incoming = header(uid = 8L, messageId = "")
+        val old = header(uid = 2L, messageId = "", unread = false, archived = true)
+        val result = reapplyPreserved(listOf(incoming), listOf(old.toPreserved()))
+
+        assertTrue(result.kept.isEmpty())
+        assertTrue(result.synced.single().archived)
+        assertFalse(result.synced.single().unread)
+    }
+
+    @Test
     fun archivedMailOutsideTheWindowIsKeptWhenUidIsFree() {
         val incoming = header(uid = 8L, messageId = "new")
         val old = header(uid = 2L, messageId = "old", archived = true)

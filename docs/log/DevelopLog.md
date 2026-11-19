@@ -433,12 +433,17 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 中文路径仍要 `android.overridePathCheck`。在 `gradle.properties` 里消掉这条实验选项提示。
 - `SettingsSection.label` 的 `@StringRes` 明确标在构造参数和读取处，避免注解默认目标变化的警告。
 
-
 ## 2026-11-20 01:21
 
-·����Ϊ�����ĺ��������� `:app:testDebugUnitTest`��
+路径改为无中文后，重新跑了 `:app:testDebugUnitTest`。
 
-- ��Ԫ�������� `app/src/test`���� 3.1 �� `BodyCleanTest`��11���� `BodyFilesTest`��4����ȫ��ͨ����
-- �ϼ� 86 ����ͨ�� 85��ʧ�� 1��`SyncPolicyTest.archivedMailOutsideTheWindowIsKeptWhenUidIsFree`��Task 2.2 ͬ�����ԣ���·���޹أ���
-- ʧ�ܵ㣺�¾��� `messageId` ��ͬ���������� / ���� / ʱ����ͬ���� `preservationFallback` ���ϣ��鵵����׵��˴����������ϡ�
-- �ܲ�ʱ���� `JAVA_HOME` ��ָ�򲻴��ڵ� `D:\Software\JAVA\JAVA11\`��������ʱ���� `D:\Software\JAVA`��JDK 17����Cursor ɳ����д `GRADLE_USER_HOME`����ָ�� `C:\Users\Ainscel\.gradle` ���������з��а档
+- 单元测试仍在 `app/src/test`，含 3.1 的 `BodyCleanTest`（11）和 `BodyFilesTest`（4），全部通过。
+- 合计 86 个，通过 85，失败 1：`SyncPolicyTest.archivedMailOutsideTheWindowIsKeptWhenUidIsFree`（Task 2.2 同步策略，与路径无关）。
+- 失败点：新旧信 `messageId` 不同，但发件人、主题和时间相同，被 `preservationFallback` 对上，归档标记套到了窗口内新信上。
+- 跑测时本机 `JAVA_HOME` 仍指向不存在的 `D:\Software\JAVA\JAVA11\`。
+
+## 2026-11-20 01:27
+
+用户级 `JAVA_HOME` 改为 `D:\Software\JAVA`（JDK 17）。机器级旧值仍是不存在的 `JAVA11`，用户级会盖过它；已经打开的终端要重开才看得到。
+
+归档回套改为：这一封有 Message-ID 时只按 ID 配对，ID 不同就不当成同一封。没有 Message-ID 时才用发件人、主题和时间。窗口外、UID 空着的归档信仍留下，UID 改成负数。`SyncPolicyTest` 补了没有 Message-ID 时仍走兜底。`:app:testDebugUnitTest` 全部通过。

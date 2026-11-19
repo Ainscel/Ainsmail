@@ -87,6 +87,8 @@ fun MailHeaderEntity.toPreserved(): PreservedLocal = PreservedLocal(
 
 /**
  * 新窗口里的信套回本机标记。
+ * 有 Message-ID 时只按它配对。两边都有 ID 且不同，就是另一封，不用发件人、主题和时间去撞。
+ * 这一封没有 Message-ID 时，才用这三项兜底。
  * 窗口里没再出现、UID 也没被占用、并且归档或本机删除过的信留在 [RebuiltHeaders.kept]，UID 改成负数。
  */
 fun reapplyPreserved(
@@ -101,8 +103,12 @@ fun reapplyPreserved(
     }
     val used = HashSet<PreservedLocal>()
     val synced = incoming.map { row ->
-        val match = row.messageId.takeIf { it.isNotBlank() }?.let(byMessage::get)
-            ?: byFallback[preservationFallback(row.fromAddress, row.subject, row.timeMillis)]
+        val messageId = normalizeMessageId(row.messageId)
+        val match = if (messageId.isNotBlank()) {
+            byMessage[messageId]
+        } else {
+            byFallback[preservationFallback(row.fromAddress, row.subject, row.timeMillis)]
+        }
         if (match == null || !used.add(match)) {
             row
         } else {
