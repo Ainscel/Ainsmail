@@ -6,7 +6,6 @@ import jakarta.mail.Store
 import jakarta.mail.UIDFolder
 import jakarta.mail.internet.ContentType
 import jakarta.mail.internet.MimeUtility
-import java.io.InputStream
 import java.nio.charset.Charset
 import org.eclipse.angus.mail.imap.IMAPMessage
 
@@ -19,11 +18,11 @@ sealed interface TextBodyFetch {
 }
 
 private const val MAX_TEXT_CHARS = 500_000
-private const val MAX_TEXT_BYTES = 1_500_000
+private const val MAX_PART_DEPTH = 8
 
 /**
  * 只取非附件的 text/html 和 text/plain。
- * 多段结构先看 BODYSTRUCTURE，再按段取文本，不把附件读进文件。
+ * 文本按段读，读到字数上限就停，不把附件读进文件。
  * 用 BODY.PEEK，避免这次读取把服务器上的未读改掉。
  */
 fun fetchTextBody(store: Store, folderPath: String, uid: Long): TextBodyFetch {
@@ -36,7 +35,7 @@ fun fetchTextBody(store: Store, folderPath: String, uid: Long): TextBodyFetch {
             val message = uidFolder.getMessageByUID(uid) ?: return TextBodyFetch.Missing
             (message as? IMAPMessage)?.setPeek(true)
             val texts = CollectedText()
-            collectText(message, texts)
+            collectText(message, texts, depth = 0)
             TextBodyFetch.Found(html = texts.html, plain = texts.plain)
         } finally {
             if (folder.isOpen) folder.close(false)
@@ -56,8 +55,8 @@ private class CollectedText {
     var plain: String? = null
 }
 
-private fun collectText(part: Part, texts: CollectedText) {
-    if (texts.html != null) return
+private fun collectText(part: Part, texts: CollectedText, depth: Int) {
+    if (depth > MAX_PART_DEPTH || texts.html != null) return
     if (isAttachment(part)) return
     val type = runCatching { part.contentType }.getOrNull().orEmpty().lowercase()
     when {
@@ -66,13 +65,13 @@ private fun collectText(part: Part, texts: CollectedText) {
         type.startsWith("multipart/") -> {
             val multipart = part.content as? Multipart ?: return
             for (index in 0 until multipart.count) {
-                collectText(multipart.getBodyPart(index), texts)
+                collectText(multipart.getBodyPart(index), texts, depth + 1)
                 if (texts.html != null) return
             }
         }
         type.startsWith("message/rfc822") -> {
             val nested = part.content as? Part ?: return
-            collectText(nested, texts)
+            collectText(nested, texts, depth + 1)
         }
     }
 }
@@ -85,22 +84,13 @@ private fun isAttachment(part: Part): Boolean {
     return !name.isNullOrBlank()
 }
 
+/** 只读开头一段。连接开了分块拉取时，停读就不会把后面的字节再要下来。 */
 private fun readLimited(part: Part): String {
-    val size = runCatching { part.size }.getOrDefault(-1)
-    val text = if (size > MAX_TEXT_BYTES) {
-        part.inputStream.bufferedReader(partCharset(part)).use { reader ->
-            val buffer = CharArray(MAX_TEXT_CHARS)
-            val count = reader.read(buffer)
-            if (count <= 0) "" else String(buffer, 0, count)
-        }
-    } else {
-        when (val content = part.content) {
-            is String -> content
-            is InputStream -> content.bufferedReader(partCharset(part)).use { it.readText() }
-            else -> ""
-        }
+    part.inputStream.bufferedReader(partCharset(part)).use { reader ->
+        val buffer = CharArray(MAX_TEXT_CHARS)
+        val count = reader.read(buffer)
+        return if (count <= 0) "" else String(buffer, 0, count)
     }
-    return if (text.length <= MAX_TEXT_CHARS) text else text.substring(0, MAX_TEXT_CHARS)
 }
 
 private fun partCharset(part: Part): Charset {

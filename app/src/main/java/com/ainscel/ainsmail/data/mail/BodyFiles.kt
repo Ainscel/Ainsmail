@@ -50,6 +50,11 @@ class BodyFiles(private val filesDir: File) {
         File(filesDir, "mail/$accountId").deleteRecursively()
     }
 
+    fun deleteDir(relativeDir: String) {
+        val dir = directory(relativeDir)
+        if (dir.exists()) dir.deleteRecursively()
+    }
+
     fun deleteFolder(accountId: String, folder: String) {
         if (!safeSegment(accountId) || !safeSegment(folder)) return
         File(filesDir, "mail/$accountId/$folder").deleteRecursively()

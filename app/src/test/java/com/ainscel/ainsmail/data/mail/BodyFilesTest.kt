@@ -46,6 +46,17 @@ class BodyFilesTest {
         assertTrue(File(root, "mail/account-1/Sent").isDirectory)
     }
 
+    @Test
+    fun deleteDirRemovesOneMail() {
+        val root = newRoot()
+        val files = BodyFiles(root)
+        val relative = bodyRelativeDir("account-1", "Inbox", "account-1:Inbox:9")
+        files.write(relative, "<p>正文</p>", "正文")
+        files.deleteDir(relative)
+        assertNull(files.readMarkdown(relative))
+        assertTrue(File(root, "mail/account-1/Inbox").isDirectory)
+    }
+
     private fun newRoot(): File {
         val root = File(System.getProperty("java.io.tmpdir"), "ainsmail-body-" + System.nanoTime())
         assertTrue(root.mkdirs())

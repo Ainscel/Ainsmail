@@ -3,6 +3,7 @@ package com.ainscel.ainsmail.data.mail
 import android.content.Context
 import android.util.Log
 import com.ainscel.ainsmail.model.Mail
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
@@ -107,6 +108,29 @@ class MailLocalStore(
     suspend fun readMarkdown(id: String): String? = withContext(io) {
         val path = dao.findHeader(id)?.bodyRelativePath.orEmpty()
         if (path.isBlank()) null else bodies.readMarkdown(path)
+    }
+
+    /**
+     * 文件丢了或读不出来时清掉处理标记，让管道重新拉这一封。
+     * 删目录失败只记日志，标记仍然清掉。
+     */
+    suspend fun invalidateBody(id: String) {
+        writes.withLock {
+            withContext(io) {
+                val row = dao.findHeader(id) ?: return@withContext
+                val path = row.bodyRelativePath
+                if (path.isNotBlank()) {
+                    try {
+                        bodies.deleteDir(path)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w(TAG, "drop body id=$id ${error.javaClass.simpleName}")
+                    }
+                }
+                dao.clearBody(id)
+            }
+        }
     }
 
     /**

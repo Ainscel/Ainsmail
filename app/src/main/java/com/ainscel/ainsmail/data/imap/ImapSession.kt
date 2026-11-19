@@ -53,6 +53,9 @@ private fun createStore(oauth: Boolean): Store {
     props["mail.imaps.ssl.enable"] = "true"
     props["mail.imaps.connectiontimeout"] = "20000"
     props["mail.imaps.timeout"] = "60000"
+    // 按块取正文。调用方读到上限就停，不必把整段先收进内存。
+    props["mail.imaps.partialfetch"] = "true"
+    props["mail.imaps.fetchsize"] = "16384"
     if (oauth) {
         props["mail.imaps.auth.mechanisms"] = "XOAUTH2"
         props["mail.imaps.auth.login.disable"] = "true"

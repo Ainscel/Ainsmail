@@ -65,11 +65,11 @@ fun prepareMailBody(html: String?, plain: String?, loadRemoteImages: Boolean = f
     val source = when {
         !html.isNullOrBlank() -> html
         !plain.isNullOrBlank() -> plainTextToHtml(plain)
-        else -> ""
+        else -> return PreparedBody("", "", "")
     }
-    val safe = if (source.isEmpty()) "" else sanitizeMailHtml(source, loadRemoteImages)
-    val markdown = if (safe.isEmpty()) "" else mailHtmlToMarkdown(safe)
-    return PreparedBody(safe, markdown, previewFromMarkdown(markdown))
+    val body = sanitizeFragment(source, loadRemoteImages)
+    val markdown = renderMarkdown(body)
+    return PreparedBody(serialize(body), markdown, previewFromMarkdown(markdown))
 }
 
 /** 按空行分段，段内换行变成 br。先转义，避免纯文本被当成标签。 */
@@ -92,18 +92,27 @@ fun plainTextToHtml(text: String): String {
  * 白名单留下段落、标题、列表、表格、引用、链接、图片位置、粗体和斜体。
  * 先按样式删掉藏起来的节点，再剥掉其余标签和属性。
  */
-fun sanitizeMailHtml(html: String, loadRemoteImages: Boolean = false): String {
+fun sanitizeMailHtml(html: String, loadRemoteImages: Boolean = false): String =
+    serialize(sanitizeFragment(html, loadRemoteImages))
+
+/** 只留段落、链接的可见文字和地址、列表文字、图片替代文字或「图片」。 */
+fun mailHtmlToMarkdown(html: String): String =
+    renderMarkdown(Jsoup.parseBodyFragment(html).body())
+
+private fun sanitizeFragment(html: String, loadRemoteImages: Boolean): Element {
     val body = Jsoup.parseBodyFragment(html).body()
     removeHidden(body)
     rewriteImages(body, loadRemoteImages)
     stripTags(body, loadRemoteImages)
+    return body
+}
+
+private fun serialize(body: Element): String {
     body.ownerDocument()?.outputSettings()?.prettyPrint(false)
     return body.html()
 }
 
-/** 只留段落、链接的可见文字和地址、列表文字、图片替代文字或「图片」。 */
-fun mailHtmlToMarkdown(html: String): String {
-    val body = Jsoup.parseBodyFragment(html).body()
+private fun renderMarkdown(body: Element): String {
     val builder = StringBuilder()
     renderChildren(body, builder)
     return builder.toString().trim()
@@ -122,12 +131,12 @@ private fun removeHidden(root: Element) {
         if (element === root) continue
         val style = element.attr("style")
         val fontHidden = element.normalName() == "font" && element.attr("size").trim() == "0"
-        if (fontHidden || (style.isNotEmpty() && hidesText(style))) hidden.add(element)
+        if (fontHidden || (style.isNotEmpty() && hidesText(element, style))) hidden.add(element)
     }
     for (element in hidden) element.remove()
 }
 
-private fun hidesText(style: String): Boolean {
+private fun hidesText(element: Element, style: String): Boolean {
     val declared = declarations(style)
     if (declared["display"] == "none") return true
     val visibility = declared["visibility"]
@@ -138,9 +147,26 @@ private fun hidesText(style: String): Boolean {
     if (fontSize != null && ZERO_FONT.matches(fontSize.replace(" ", ""))) return true
     val color = declared["color"]?.let(::parseColorToken)
     if (color == "transparent") return true
-    val background = declared["background-color"]?.let(::parseColorToken)
+    val ownBackground = declared["background-color"]?.let(::parseColorToken)
         ?: declared["background"]?.let(::colorInBackground)
+    val background = ownBackground ?: ancestorBackground(element)
     return color != null && background != null && color == background
+}
+
+/** 字色写在子节点、背景写在父节点时，同样当成藏起来的词。 */
+private fun ancestorBackground(element: Element): String? {
+    var parent = element.parent()
+    while (parent != null) {
+        val style = parent.attr("style")
+        if (style.isNotEmpty()) {
+            val declared = declarations(style)
+            val background = declared["background-color"]?.let(::parseColorToken)
+                ?: declared["background"]?.let(::colorInBackground)
+            if (background != null) return background
+        }
+        parent = parent.parent()
+    }
+    return null
 }
 
 private fun declarations(style: String): Map<String, String> {

@@ -9,6 +9,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.ainscel.ainsmail.data.mail.BodyAttempt
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.model.AccountBadgeStyle
@@ -24,11 +25,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -45,8 +48,9 @@ class BodyWash(
     val resume: (onNeedsReauth: (String) -> Unit) -> Unit,
     val pause: () -> Unit,
     val stop: () -> Unit,
-    val prioritize: (String) -> Unit,
+    val prioritize: suspend (String) -> BodyAttempt,
     val readMarkdown: suspend (String) -> String?,
+    val invalidateBody: suspend (String) -> Unit,
 )
 
 /** 首拉结果。失败的账号不在 [readyIds] 里，这一轮不进入保活。 */
@@ -218,7 +222,8 @@ class MailboxViewModel(
     }
 
     /**
-     * 打开一封真信。已经洗好就读 Markdown；还没有就把这一封插到队首，内容区保持等待。
+     * 打开一封真信。已经洗好就读 Markdown；还没有就把这一封插到队首。
+     * 这一轮失败就停在失败文案上，过一会儿再试。登录过期则等到重新登录。
      */
     fun onMailOpened(id: String) {
         if (showingSamples) return
@@ -226,27 +231,78 @@ class MailboxViewModel(
         openedId = id
         openedReading = DetailReading.Waiting
         openJob?.cancel()
-        openJob = viewModelScope.launch {
-            val ready = session.mails.find { it.id == id }?.bodyReady == true
-            if (!ready) {
-                bodyWash.prioritize(id)
-                snapshotFlow {
-                    contentEpoch
-                    session.mails.find { it.id == id }?.bodyReady == true
-                }.first { it }
+        openJob = viewModelScope.launch { loadOpenedBody(id) }
+    }
+
+    private suspend fun loadOpenedBody(id: String) {
+        var forceWash = false
+        var readMisses = 0
+        while (currentCoroutineContext().isActive && openedId == id) {
+            val mail = session.mails.find { it.id == id } ?: return
+            if (!mail.bodyReady || forceWash) {
+                when (val attempt = bodyWash.prioritize(id)) {
+                    BodyAttempt.Saved -> forceWash = false
+                    BodyAttempt.Failed -> {
+                        if (openedId != id) return
+                        openedReading = DetailReading.Failed
+                        delay(BODY_RETRY_MS)
+                        continue
+                    }
+                    BodyAttempt.NeedsReauth -> {
+                        if (openedId != id) return
+                        openedReading = DetailReading.Failed
+                        waitUntilLoginFresh(mail.accountId)
+                        if (openedId != id) return
+                        openedReading = DetailReading.Waiting
+                        continue
+                    }
+                }
             }
-            if (openedId != id || !currentCoroutineContext().isActive) return@launch
+            if (openedId != id) return
             val text = try {
-                bodyWash.readMarkdown(id).orEmpty()
+                bodyWash.readMarkdown(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.w("AinsmailBody", "read id=$id ${error.javaClass.simpleName}")
-                return@launch
+                null
             }
-            if (openedId != id) return@launch
-            openedReading = DetailReading.Markdown(text)
+            if (openedId != id) return
+            if (text != null) {
+                openedReading = DetailReading.Markdown(text)
+                return
+            }
+            readMisses++
+            openedReading = DetailReading.Failed
+            forceWash = true
+            val cleared = try {
+                bodyWash.invalidateBody(id)
+                true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailBody", "invalidate id=$id ${error.javaClass.simpleName}")
+                false
+            }
+            if (!cleared || readMisses >= BODY_READ_MISS_LIMIT) delay(BODY_RETRY_MS)
         }
+    }
+
+    /** 过期标记出现后，等到用户重新登录再洗。标记没写上时隔一段时间再试，避免空转连 IMAP。 */
+    private suspend fun waitUntilLoginFresh(accountId: String) {
+        if (!awaitReauthMarked(accountId, REAUTH_MARK_MS) &&
+            !awaitReauthMarked(accountId, BODY_REAUTH_RETRY_MS)
+        ) {
+            return
+        }
+        snapshotFlow { accountId !in reauthAccountIds }.first { it }
+    }
+
+    private suspend fun awaitReauthMarked(accountId: String, timeoutMs: Long): Boolean {
+        if (accountId in reauthAccountIds) return true
+        return withTimeoutOrNull(timeoutMs) {
+            snapshotFlow { accountId in reauthAccountIds }.first { it }
+        } != null
     }
 
     /** 在组合里调用。和 [detail] 用同一次订阅。 */
@@ -455,6 +511,11 @@ class MailboxViewModel(
     }
 
     companion object {
+        private const val BODY_RETRY_MS = 10_000L
+        private const val BODY_READ_MISS_LIMIT = 3
+        private const val REAUTH_MARK_MS = 2_000L
+        private const val BODY_REAUTH_RETRY_MS = 5 * 60_000L
+
         fun factory(
             accounts: List<Account>,
             mails: List<Mail>,

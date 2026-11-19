@@ -85,6 +85,11 @@ fun MailDetailPane(
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    DetailReading.Failed -> Text(
+                        text = stringResource(R.string.detail_body_failed),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     is DetailReading.Markdown -> Text(
                         text = reading.text,
                         style = MaterialTheme.typography.bodyLarge,

@@ -105,6 +105,7 @@ data class AccountUi(
 @Immutable
 sealed interface DetailReading {
     data object Waiting : DetailReading
+    data object Failed : DetailReading
     data class Markdown(val text: String) : DetailReading
 }
 

@@ -73,8 +73,9 @@ fun MailApp(modifier: Modifier = Modifier) {
             resume = pipeline::resume,
             pause = pipeline::pause,
             stop = pipeline::stop,
-            prioritize = pipeline::prioritize,
+            prioritize = pipeline::prioritizeAndAwait,
             readMarkdown = mailStore::readMarkdown,
+            invalidateBody = mailStore::invalidateBody,
         )
     }
     val mailboxFactory = remember(book, mailStore, firstSync, liveSync, display, bodyWash) {

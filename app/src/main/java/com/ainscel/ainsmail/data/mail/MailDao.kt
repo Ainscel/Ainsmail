@@ -210,8 +210,17 @@ interface MailDao {
 
     @Query(
         """
+        UPDATE mail_headers
+        SET bodyRelativePath = '', bodyProcessedAt = NULL, preview = ''
+        WHERE id = :id
+        """,
+    )
+    suspend fun clearBody(id: String)
+
+    @Query(
+        """
         SELECT id FROM mail_headers
-        WHERE bodyProcessedAt IS NULL
+        WHERE bodyProcessedAt IS NULL AND locallyDeleted = 0
         ORDER BY timeMillis DESC
         LIMIT :limit
         """,

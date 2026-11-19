@@ -134,6 +134,37 @@ class BodyCleanTest {
     }
 
     @Test
+    fun dropsInheritedSameColor() {
+        val html = sanitizeMailHtml(
+            """<div style="background-color:#ffffff"><span style="color:white">父级同色</span>留下</div>""",
+        )
+        assertFalse(html.contains("父级同色"))
+        assertTrue(html.contains("留下"))
+    }
+
+    @Test
+    fun dropsProtocolRelativeLink() {
+        val html = sanitizeMailHtml("""<p><a href="//evil.example/a">相对</a></p>""")
+        assertTrue(html.contains("相对"))
+        assertFalse(html.contains("evil.example"))
+        assertFalse(html.contains("href"))
+        val markdown = mailHtmlToMarkdown(html)
+        assertTrue(markdown.contains("相对"))
+        assertFalse(markdown.contains("evil.example"))
+    }
+
+    @Test
+    fun prepareMatchesSanitizeAndMarkdown() {
+        val source = """<p onclick="x">你好</p><div style="display:none">藏</div><a href="//evil.example">相对</a>"""
+        val prepared = prepareMailBody(html = source, plain = "纯文本不该出现")
+        val safe = sanitizeMailHtml(source)
+        assertEquals(safe, prepared.html)
+        assertEquals(mailHtmlToMarkdown(safe), prepared.markdown)
+        assertFalse(prepared.markdown.contains("藏"))
+        assertFalse(prepared.preview.contains("藏"))
+    }
+
+    @Test
     fun htmlWinsWhenBothPartsExist() {
         val prepared = prepareMailBody(
             html = "<p>网页</p>",

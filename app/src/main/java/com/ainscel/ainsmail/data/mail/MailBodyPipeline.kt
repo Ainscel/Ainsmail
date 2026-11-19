@@ -8,6 +8,7 @@ import com.ainscel.ainsmail.data.imap.openImapStore
 import com.ainscel.ainsmail.security.AccountBook
 import jakarta.mail.Store
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -21,6 +22,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** 打开的信这一轮洗涤结果。失败不会清掉已经写好的文件。 */
+sealed interface BodyAttempt {
+    data object Saved : BodyAttempt
+    data object Failed : BodyAttempt
+    data object NeedsReauth : BodyAttempt
+}
+
 /**
  * 前台把未处理的信洗成文件。一次只开一条额外的 IMAP，不占用 IDLE 那条连接。
  * 离开前台只停后续任务，当前这一封写完再断开。
@@ -32,6 +40,7 @@ class MailBodyPipeline(
 ) {
     private val queueLock = Mutex()
     private val priority = ArrayDeque<String>()
+    private val waiters = HashMap<String, MutableList<CompletableDeferred<BodyAttempt>>>()
     private val failures = HashMap<String, Failure>()
     private val accountHold = HashMap<String, Long>()
     private val reauthSent = HashSet<String>()
@@ -67,7 +76,10 @@ class MailBodyPipeline(
             try {
                 loop()
             } finally {
-                withContext(NonCancellable) { closeConnection() }
+                withContext(NonCancellable) {
+                    closeConnection()
+                    settleAll(BodyAttempt.Failed)
+                }
             }
         }
     }
@@ -84,14 +96,26 @@ class MailBodyPipeline(
         wake.trySend(Unit)
     }
 
-    fun prioritize(id: String) {
-        val currentScope = scope ?: return
-        currentScope.launch {
+    /**
+     * 插到队首并等这一轮结束。不看后台退避，打开的信可以立刻重试。
+     * 调用方取消时不再占用名额，进行中的那一封仍会写完。
+     */
+    suspend fun prioritizeAndAwait(id: String): BodyAttempt {
+        val deferred = CompletableDeferred<BodyAttempt>()
+        queueLock.withLock {
+            priority.remove(id)
+            priority.addFirst(id)
+            waiters.getOrPut(id) { ArrayList(1) }.add(deferred)
+        }
+        wake.trySend(Unit)
+        try {
+            return deferred.await()
+        } finally {
             queueLock.withLock {
-                priority.remove(id)
-                priority.addFirst(id)
+                val pending = waiters[id] ?: return@withLock
+                pending.remove(deferred)
+                if (pending.isEmpty()) waiters.remove(id)
             }
-            wake.trySend(Unit)
         }
     }
 
@@ -107,14 +131,18 @@ class MailBodyPipeline(
                 withTimeoutOrNull(IDLE_WAIT_MS) { wake.receive() }
                 continue
             }
+            var attempt: BodyAttempt = BodyAttempt.Failed
             try {
-                process(id)
+                attempt = wash(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.w(TAG, "wash id=$id ${error.javaClass.simpleName}")
                 closeConnection()
                 noteFailure(id)
+                attempt = BodyAttempt.Failed
+            } finally {
+                withContext(NonCancellable) { settle(id, attempt) }
             }
         }
     }
@@ -138,40 +166,44 @@ class MailBodyPipeline(
         return failure.nextAt <= now
     }
 
-    private suspend fun process(id: String) {
-        val header = store.findHeader(id) ?: return
-        if (header.bodyProcessedAt != null) return
-        if (MailSyncGate.isDropped(header.accountId)) return
+    private suspend fun wash(id: String): BodyAttempt {
+        val header = store.findHeader(id) ?: return BodyAttempt.Failed
+        if (header.bodyProcessedAt != null) {
+            failures.remove(id)
+            return BodyAttempt.Saved
+        }
+        if (MailSyncGate.isDropped(header.accountId)) return BodyAttempt.Failed
         if (header.uid <= 0L) {
-            finish(id, prepareMailBody(html = null, plain = null))
-            return
+            return finish(id, prepareMailBody(html = null, plain = null))
         }
         val cursor = store.cursor(header.accountId, header.remoteFolder)
         if (cursor == null || cursor.folderPath.isBlank()) {
             noteFailure(id)
-            return
+            return BodyAttempt.Failed
         }
         if (book.credentialsFor(header.accountId) == null) {
             noteFailure(id)
-            return
+            return BodyAttempt.Failed
         }
         val imapStore = when (val link = connection(header.accountId)) {
-            Link.Reauth -> return
+            Link.Reauth -> return BodyAttempt.NeedsReauth
             Link.Failed -> {
                 noteFailure(id)
-                return
+                return BodyAttempt.Failed
             }
             is Link.Open -> link.store
         }
-        when (val fetched = fetchTextBody(imapStore, cursor.folderPath, header.uid)) {
+        return when (val fetched = fetchTextBody(imapStore, cursor.folderPath, header.uid)) {
             TextBodyFetch.NeedsReauth -> {
                 closeConnection()
                 reportReauth(header.accountId)
+                BodyAttempt.NeedsReauth
             }
             is TextBodyFetch.Failed -> {
                 Log.w(TAG, "fetch id=$id ${fetched.reason}")
                 closeConnection()
                 noteFailure(id)
+                BodyAttempt.Failed
             }
             TextBodyFetch.Missing -> finish(id, prepareMailBody(html = null, plain = null))
             is TextBodyFetch.Found -> finish(id, prepareMailBody(fetched.html, fetched.plain))
@@ -201,7 +233,7 @@ class MailBodyPipeline(
         }
     }
 
-    private suspend fun finish(id: String, prepared: PreparedBody) {
+    private suspend fun finish(id: String, prepared: PreparedBody): BodyAttempt {
         val saved = store.saveBody(
             id = id,
             html = prepared.html,
@@ -209,7 +241,27 @@ class MailBodyPipeline(
             preview = prepared.preview,
             processedAt = System.currentTimeMillis(),
         )
-        if (saved) failures.remove(id) else noteFailure(id)
+        return if (saved) {
+            failures.remove(id)
+            BodyAttempt.Saved
+        } else {
+            noteFailure(id)
+            BodyAttempt.Failed
+        }
+    }
+
+    private suspend fun settle(id: String, attempt: BodyAttempt) {
+        val pending = queueLock.withLock { waiters.remove(id).orEmpty() }
+        for (waiter in pending) waiter.complete(attempt)
+    }
+
+    private suspend fun settleAll(attempt: BodyAttempt) {
+        val pending = queueLock.withLock {
+            val all = waiters.values.flatten()
+            waiters.clear()
+            all
+        }
+        for (waiter in pending) waiter.complete(attempt)
     }
 
     private fun noteFailure(id: String) {
