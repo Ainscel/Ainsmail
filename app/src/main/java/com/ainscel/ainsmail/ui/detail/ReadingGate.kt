@@ -48,7 +48,8 @@ class ReadingGate {
             show(ready)
             return
         }
-        if (front != null) {
+        if (front != null || bothCreated()) {
+            // 两份已经能用，或正在看其中一份：新的一封交给隐藏槽，不钉在 Markdown。
             pinned = false
             originalBusy = false
             pending = Pending(id, force = false, ticket = ++tickets)
@@ -147,6 +148,8 @@ class ReadingGate {
         originalBusy = false
         if (openId != null) pinned = true
     }
+
+    private fun bothCreated(): Boolean = slots.all { it.created }
 
     private fun readySlot(id: String): Int? {
         val index = slots.indexOfFirst { it.created && !it.loading && it.mailId == id }

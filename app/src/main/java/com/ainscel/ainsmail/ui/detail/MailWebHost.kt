@@ -2,6 +2,7 @@ package com.ainscel.ainsmail.ui.detail
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Color
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.WebResourceError
@@ -11,10 +12,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 
 /** 离开正文再进来仍用这两份。进程还在时不跟着页面销毁。 */
-class MailWebHost private constructor(
-    context: Context,
-) {
-    private val appContext = context.applicationContext
+class MailWebHost private constructor() {
     private val views = arrayOfNulls<WebView>(2)
     private val tokens = IntArray(2)
     private var listed = true
@@ -26,11 +24,15 @@ class MailWebHost private constructor(
         listed = false
     }
 
-    /** 只建给出的那一槽。缺包或构造失败时返回 false，调用方等下一次空闲。 */
-    fun create(slot: Int): Boolean {
+    /**
+     * 只建给出的那一槽。用界面的 Context，应用 Context 建出来的 WebView 经常是空白。
+     * 缺包或构造失败时返回 false，调用方等下一次空闲。
+     */
+    fun create(uiContext: Context, slot: Int): Boolean {
         if (views.getOrNull(slot) != null) return true
         return try {
-            val web = WebView(appContext)
+            val web = WebView(uiContext)
+            web.setBackgroundColor(Color.WHITE)
             web.settings.apply {
                 javaScriptEnabled = false
                 allowFileAccess = false
@@ -41,7 +43,9 @@ class MailWebHost private constructor(
                 allowContentAccess = false
                 domStorageEnabled = false
                 setGeolocationEnabled(false)
-                blockNetworkLoads = true
+                // 只拦图片。拦全部网络时，带 https 基址的正文也会被收成空白页。
+                blockNetworkLoads = false
+                blockNetworkImage = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
             web.webViewClient = QuietClient
@@ -72,8 +76,8 @@ class MailWebHost private constructor(
                 onDone(ok)
             }
         }
-        web.settings.blockNetworkLoads = !allowsImages
-        web.loadDataWithBaseURL(BASE, document(html), "text/html", "utf-8", null)
+        web.settings.blockNetworkImage = !allowsImages
+        web.loadDataWithBaseURL(PAGE, document(html), "text/html", "utf-8", null)
     }
 
     fun destroyAll() {
@@ -98,7 +102,7 @@ class MailWebHost private constructor(
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val text = request.url?.toString().orEmpty()
-            if (text.isEmpty() || text == "about:blank" || text.startsWith(BASE) || text.startsWith("data:")) {
+            if (text.isEmpty() || text == "about:blank" || text.startsWith(PAGE) || text.startsWith("data:")) {
                 return false
             }
             openExternalLink(view.context, text)
@@ -106,7 +110,8 @@ class MailWebHost private constructor(
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            if (url == null || url == "about:blank") return
+            // 构造时的 about:blank 不算载完，否则会在正文写上之前就切到空白页。
+            if (url == null || !url.startsWith(PAGE)) return
             report(true)
         }
 
@@ -135,15 +140,15 @@ class MailWebHost private constructor(
         const val BACKGROUND_RELEASE_MS = 120_000L
 
         private const val TAG = "AinsmailRead"
-        private const val BASE = "https://ainsmail.invalid/"
+        private const val PAGE = "https://ainsmail.invalid/"
 
         @SuppressLint("StaticFieldLeak")
-        private var shared: MailWebHost? = null
+        private var instance: MailWebHost? = null
 
-        fun shared(context: Context): MailWebHost {
-            shared?.let { return it }
+        fun shared(): MailWebHost {
+            instance?.let { return it }
             return synchronized(this) {
-                shared ?: MailWebHost(context.applicationContext).also { shared = it }
+                instance ?: MailWebHost().also { instance = it }
             }
         }
     }

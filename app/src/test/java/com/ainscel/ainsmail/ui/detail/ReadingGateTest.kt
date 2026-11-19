@@ -22,6 +22,22 @@ class ReadingGateTest {
     }
 
     @Test
+    fun switchingAfterBothSlotsExistSchedulesTheNewMail() {
+        val gate = ReadingGate()
+        gate.onOpen("a")
+        gate.onCreateSucceeded(0)
+        gate.onCreateSucceeded(1)
+        assertFalse(gate.showingHtml)
+        gate.onOpen("b")
+        val load = gate.nextAction() as ReadingGate.Action.Load
+        assertEquals(0, load.slot)
+        assertEquals("b", load.mailId)
+        assertTrue(gate.onLoadStarted(0, load.ticket))
+        assertEquals(ReadingGate.LoadResult.Shown, gate.onLoadFinished(0, "b", ok = true))
+        assertEquals(0, gate.frontSlot)
+    }
+
+    @Test
     fun switchingWhileHtmlKeepsTheFrontUntilTheOtherSlotLoads() {
         val gate = shown("a")
         gate.onOpen("b")

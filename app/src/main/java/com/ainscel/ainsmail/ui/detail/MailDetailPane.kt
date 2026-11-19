@@ -22,12 +22,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.zIndex
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.ui.mailbox.DetailReading
 import com.ainscel.ainsmail.ui.mailbox.MailDetailUi
@@ -95,8 +95,14 @@ fun MailDetailPane(
                     .fillMaxWidth()
                     .padding(top = 16.dp),
             ) {
-                // 两份都按正文区的宽度测量。正在载的那份不画出来，载完再提到前面。
-                Box(Modifier.fillMaxSize().holdWidthUntilSettled()) {
+                // 两份都按正文区的宽度测量。正在载的那份挪到裁切外，载完再挪回来。
+                // 不用 graphicsLayer 把 WebView 淡掉，淡掉之后它的画面会一直是空的。
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
+                        .holdWidthUntilSettled(),
+                ) {
                     WebSlots(
                         webHost = webHost,
                         webRevision = webRevision,
@@ -196,16 +202,29 @@ private fun WebSlots(
                     web
                 },
                 update = { view ->
-                    // 读一次修订号，新建的那一槽才会进入组合。不按它拆掉已经挂上的实例。
-                    if (view.tag != webRevision) view.tag = webRevision
+                    val marker = if (front) webRevision else -webRevision - 1
+                    if (view.tag != marker) {
+                        val becameVisible = front && view.tag != webRevision
+                        view.tag = marker
+                        if (becameVisible) {
+                            view.post {
+                                view.requestLayout()
+                                view.invalidate()
+                            }
+                        }
+                    }
                 },
                 onRelease = { view ->
                     (view.parent as? ViewGroup)?.removeView(view)
                 },
                 modifier = Modifier
                     .fillMaxSize()
-                    .zIndex(if (front) 1f else 0f)
-                    .graphicsLayer { alpha = if (front) 1f else 0f },
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints)
+                        layout(placeable.width, placeable.height) {
+                            placeable.place(if (front) 0 else placeable.width, 0)
+                        }
+                    },
             )
         }
     }

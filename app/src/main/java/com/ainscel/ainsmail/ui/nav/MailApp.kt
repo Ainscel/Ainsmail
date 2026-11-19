@@ -129,7 +129,7 @@ fun MailApp(modifier: Modifier = Modifier) {
     var resizing by remember { mutableStateOf(false) }
     var pressed by remember { mutableStateOf(false) }
     var releaseTick by remember { mutableIntStateOf(0) }
-    val webHost = remember { MailWebHost.shared(appContext) }
+    val webHost = remember { MailWebHost.shared() }
     // 当前页面切换是零时长，转场不占这道门闩。以后若恢复过渡，把这段置为忙碌即可。
     val transitioning = false
     val interactionBusy = scrolling || resizing || overlay.animating || pressed || transitioning
@@ -202,7 +202,7 @@ fun MailApp(modifier: Modifier = Modifier) {
         when (val action = mailbox.nextIdleAction()) {
             null -> Unit
             is ReadingGate.Action.Create -> {
-                if (webHost.create(action.slot)) mailbox.onSlotCreated(action.slot)
+                if (webHost.create(context, action.slot)) mailbox.onSlotCreated(action.slot)
             }
             is ReadingGate.Action.Load -> {
                 val html = mailbox.cachedHtml(action.mailId) ?: withContext(Dispatchers.IO) {
