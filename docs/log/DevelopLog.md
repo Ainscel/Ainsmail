@@ -433,3 +433,12 @@ Gmail ç™»å½•ä»æ¡Œé¢å›ç¯æ”¹æˆ Android å®¢æˆ·ç«¯ + Play æˆæƒã€‚
 - ä¸­æ–‡è·¯å¾„ä»è¦ `android.overridePathCheck`ã€‚åœ¨ `gradle.properties` é‡Œæ¶ˆæ‰è¿™æ¡å®éªŒé€‰é¡¹æç¤ºã€‚
 - `SettingsSection.label` çš„ `@StringRes` æ˜ç¡®æ ‡åœ¨æ„é€ å‚æ•°å’Œè¯»å–å¤„ï¼Œé¿å…æ³¨è§£é»˜è®¤ç›®æ ‡å˜åŒ–çš„è­¦å‘Šã€‚
 
+
+## 2026-11-20 01:21
+
+Â·¾¶¸ÄÎªÎŞÖĞÎÄºó£¬ÖØĞÂÅÜÁË `:app:testDebugUnitTest`¡£
+
+- µ¥Ôª²âÊÔÈÔÔÚ `app/src/test`£¬º¬ 3.1 µÄ `BodyCleanTest`£¨11£©ºÍ `BodyFilesTest`£¨4£©£¬È«²¿Í¨¹ı¡£
+- ºÏ¼Æ 86 ¸ö£¬Í¨¹ı 85£¬Ê§°Ü 1£º`SyncPolicyTest.archivedMailOutsideTheWindowIsKeptWhenUidIsFree`£¨Task 2.2 Í¬²½²ßÂÔ£¬ÓëÂ·¾¶ÎŞ¹Ø£©¡£
+- Ê§°Üµã£ºĞÂ¾ÉĞÅ `messageId` ²»Í¬£¬µ«·¢¼şÈË / Ö÷Ìâ / Ê±¼äÏàÍ¬£¬±» `preservationFallback` ¶ÔÉÏ£¬¹éµµ±ê¼ÇÌ×µ½ÁË´°¿ÚÄÚĞÂĞÅÉÏ¡£
+- ÅÜ²âÊ±±¾»ú `JAVA_HOME` ÈÔÖ¸Ïò²»´æÔÚµÄ `D:\Software\JAVA\JAVA11\`£¬±¾´ÎÁÙÊ±¸ÄÓÃ `D:\Software\JAVA`£¨JDK 17£©¡£Cursor É³Ïä»á¸ÄĞ´ `GRADLE_USER_HOME`£¬ĞèÖ¸»Ø `C:\Users\Ainscel\.gradle` ²ÅÄÜÓÃÒÑÓĞ·¢ĞĞ°æ¡£
