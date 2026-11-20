@@ -468,3 +468,12 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 两份 WebView 都建好之后，`front` 仍是空的，换信被当成「还不能显示」钉回 Markdown。改成：打开时两份都还没建好才钉住；已经建好再打开另一封，交给隐藏槽去载。
 - 「按原版式查看」切过去只剩标题，是正文被 `graphicsLayer` 淡掉，WebView 画不出画面；同时 `blockNetworkLoads` 把带 https 基址的正文收成空白页。隐藏槽改成挪出裁切区，只拦网络图片，并用界面 Context 创建 WebView。
 - `:app:testDebugUnitTest` 全部通过。
+
+## 2026-11-20 12:51
+
+修 WebView 切过去之后正文仍是空白。
+
+- 隐藏槽被挪出裁切区，父级 `clipToBounds` 又是一层 graphicsLayer。WebView 在可见区域为空时不把文档画进缓冲，载入回调仍报成功，挪回来也还是空的。
+- 两份改为放在正文区同一位置、同一尺寸。隐藏的那份只设为不可见。创建时用软件层绘制，并打开屏外预光栅。
+- 正文改为 `loadDataWithBaseURL(null, ...)`，不再用解析不了的 https 基址。还没挂上窗口或宽度为 0 时等一次布局再载。
+- `:app:testDebugUnitTest` 全部通过。

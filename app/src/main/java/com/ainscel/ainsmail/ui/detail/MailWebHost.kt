@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.util.Log
+import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -33,6 +35,8 @@ class MailWebHost private constructor() {
         return try {
             val web = WebView(uiContext)
             web.setBackgroundColor(Color.WHITE)
+            // 静态正文走普通 onDraw。硬件层在不可见时画不出缓冲，切到前面仍是空白。
+            web.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             web.settings.apply {
                 javaScriptEnabled = false
                 allowFileAccess = false
@@ -43,7 +47,7 @@ class MailWebHost private constructor() {
                 allowContentAccess = false
                 domStorageEnabled = false
                 setGeolocationEnabled(false)
-                // 只拦图片。拦全部网络时，带 https 基址的正文也会被收成空白页。
+                offscreenPreRaster = true
                 blockNetworkLoads = false
                 blockNetworkImage = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -70,14 +74,76 @@ class MailWebHost private constructor() {
             return
         }
         val token = ++tokens[slot]
+        web.settings.blockNetworkImage = !allowsImages
+        loadWhenLaidOut(web, slot, token, html, onDone)
+    }
+
+    /** 还没挂上窗口或宽度仍是 0 时先不载，避免在 0 宽上排成一页空白。 */
+    private fun loadWhenLaidOut(
+        web: WebView,
+        slot: Int,
+        token: Int,
+        html: String,
+        onDone: (Boolean) -> Unit,
+    ) {
+        if (tokens[slot] != token) return
+        if (web.isAttachedToWindow && web.width > 0) {
+            dispatchLoad(web, slot, token, html, onDone)
+            return
+        }
+        val onLayout = object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (tokens[slot] != token) {
+                    removeLayoutListener(web, this)
+                    return
+                }
+                if (!web.isAttachedToWindow || web.width == 0) return
+                removeLayoutListener(web, this)
+                dispatchLoad(web, slot, token, html, onDone)
+            }
+        }
+        if (web.isAttachedToWindow) {
+            web.viewTreeObserver.addOnGlobalLayoutListener(onLayout)
+            web.requestLayout()
+            return
+        }
+        web.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                web.removeOnAttachStateChangeListener(this)
+                if (tokens[slot] != token) return
+                if (web.width > 0) {
+                    dispatchLoad(web, slot, token, html, onDone)
+                    return
+                }
+                web.viewTreeObserver.addOnGlobalLayoutListener(onLayout)
+                web.requestLayout()
+            }
+
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
+    }
+
+    private fun removeLayoutListener(web: WebView, listener: ViewTreeObserver.OnGlobalLayoutListener) {
+        val observer = web.viewTreeObserver
+        if (observer.isAlive) observer.removeOnGlobalLayoutListener(listener)
+    }
+
+    /** 基址用 null，避免 WebView 把正文当成一次解析不了的 https 导航。 */
+    private fun dispatchLoad(
+        web: WebView,
+        slot: Int,
+        token: Int,
+        html: String,
+        onDone: (Boolean) -> Unit,
+    ) {
+        if (tokens[slot] != token) return
         web.webViewClient = LoadClient(slot, token) { ok ->
             if (tokens[slot] == token) {
                 tokens[slot] = token + 1
                 onDone(ok)
             }
         }
-        web.settings.blockNetworkImage = !allowsImages
-        web.loadDataWithBaseURL(PAGE, document(html), "text/html", "utf-8", null)
+        web.loadDataWithBaseURL(null, document(html), "text/html", "utf-8", null)
     }
 
     fun destroyAll() {
@@ -102,7 +168,7 @@ class MailWebHost private constructor() {
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val text = request.url?.toString().orEmpty()
-            if (text.isEmpty() || text == "about:blank" || text.startsWith(PAGE) || text.startsWith("data:")) {
+            if (text.isEmpty() || text == "about:blank" || text.startsWith("data:")) {
                 return false
             }
             openExternalLink(view.context, text)
@@ -110,9 +176,8 @@ class MailWebHost private constructor() {
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
-            // 构造时的 about:blank 不算载完，否则会在正文写上之前就切到空白页。
-            if (url == null || !url.startsWith(PAGE)) return
-            report(true)
+            val text = url.orEmpty()
+            if (text.isEmpty() || text == "about:blank" || text.startsWith("data:")) report(true)
         }
 
         override fun onReceivedError(
@@ -140,7 +205,6 @@ class MailWebHost private constructor() {
         const val BACKGROUND_RELEASE_MS = 120_000L
 
         private const val TAG = "AinsmailRead"
-        private const val PAGE = "https://ainsmail.invalid/"
 
         @SuppressLint("StaticFieldLeak")
         private var instance: MailWebHost? = null

@@ -1,5 +1,6 @@
 package com.ainscel.ainsmail.ui.detail
 
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Arrangement
@@ -22,8 +23,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -95,14 +94,8 @@ fun MailDetailPane(
                     .fillMaxWidth()
                     .padding(top = 16.dp),
             ) {
-                // 两份都按正文区的宽度测量。正在载的那份挪到裁切外，载完再挪回来。
-                // 不用 graphicsLayer 把 WebView 淡掉，淡掉之后它的画面会一直是空的。
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                        .holdWidthUntilSettled(),
-                ) {
+                // 两份都按正文区的尺寸测量。隐藏的那份只是不可见，不挪出画面，也不套裁切层。
+                Box(Modifier.fillMaxSize().holdWidthUntilSettled()) {
                     WebSlots(
                         webHost = webHost,
                         webRevision = webRevision,
@@ -202,6 +195,7 @@ private fun WebSlots(
                     web
                 },
                 update = { view ->
+                    view.visibility = if (front) View.VISIBLE else View.INVISIBLE
                     val marker = if (front) webRevision else -webRevision - 1
                     if (view.tag != marker) {
                         val becameVisible = front && view.tag != webRevision
@@ -217,14 +211,7 @@ private fun WebSlots(
                 onRelease = { view ->
                     (view.parent as? ViewGroup)?.removeView(view)
                 },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .layout { measurable, constraints ->
-                        val placeable = measurable.measure(constraints)
-                        layout(placeable.width, placeable.height) {
-                            placeable.place(if (front) 0 else placeable.width, 0)
-                        }
-                    },
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
