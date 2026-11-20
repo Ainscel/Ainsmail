@@ -75,9 +75,13 @@ internal fun MailNavHost(
                     onScrollActive = onScrollActive,
                 )
             }
-            entry<MailDetailRoute>(metadata = TwoPaneStrategy.secondaryPane()) { route ->
+            entry<MailDetailRoute>(
+                clazzContentKey = { _ -> DETAIL_CONTENT_KEY },
+                metadata = TwoPaneStrategy.secondaryPane(),
+            ) { route ->
                 LaunchedEffect(route.mailId) { mailbox.onMailOpened(route.mailId) }
                 MailDetailPane(
+                    mailId = route.mailId,
                     detail = mailbox.detail(route.mailId),
                     webHost = webHost,
                     webRevision = mailbox.webRevision,
@@ -135,9 +139,15 @@ private fun openSettingsSection(
     backStack.add(SettingsSectionRoute(section))
 }
 
+private const val DETAIL_CONTENT_KEY = "mail-detail"
+
+/** 栈里只留一条正文。换信就地替换，组合不跟着邮件 id 拆掉。 */
 private fun openMail(backStack: NavBackStack<NavKey>, id: String) {
-    val current = backStack.lastOrNull()
-    if (current is MailDetailRoute && current.mailId == id) return
-    backStack.removeAll { it is MailDetailRoute }
-    backStack.add(MailDetailRoute(id))
+    val index = backStack.indexOfLast { it is MailDetailRoute }
+    if (index < 0) {
+        backStack.add(MailDetailRoute(id))
+        return
+    }
+    if ((backStack[index] as MailDetailRoute).mailId == id) return
+    backStack[index] = MailDetailRoute(id)
 }

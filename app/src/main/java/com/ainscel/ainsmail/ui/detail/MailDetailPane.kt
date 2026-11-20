@@ -3,6 +3,7 @@ package com.ainscel.ainsmail.ui.detail
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -41,6 +42,7 @@ private val DetailActionGap = 8.dp
 
 @Composable
 fun MailDetailPane(
+    mailId: String,
     detail: MailDetailUi?,
     webHost: MailWebHost,
     webRevision: Int,
@@ -94,7 +96,7 @@ fun MailDetailPane(
                     .fillMaxWidth()
                     .padding(top = 16.dp),
             ) {
-                // 两份都按正文区的尺寸测量。隐藏的那份只是不可见，不挪出画面，也不套裁切层。
+                // 两份都按正文区的尺寸测量。原版式时叠在一起，当前这份盖住正在载的那份。
                 Box(Modifier.fillMaxSize().holdWidthUntilSettled()) {
                     WebSlots(
                         webHost = webHost,
@@ -104,11 +106,12 @@ fun MailDetailPane(
                     )
                 }
                 if (!showHtml) {
+                    val scroll = remember(mailId) { ScrollState(0) }
                     SelectionContainer(Modifier.fillMaxSize()) {
                         Column(
                             Modifier
                                 .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
+                                .verticalScroll(scroll)
                                 .padding(horizontal = 20.dp),
                         ) {
                             when (val reading = detail.reading) {
@@ -181,9 +184,13 @@ private fun WebSlots(
     frontSlot: Int?,
     visible: Boolean,
 ) {
-    for (slot in 0..1) {
+    // 创建发生在组合外。修订号变了才重新看哪一槽已经有实例。
+    val present = remember(webRevision) {
+        (0..1).filter { webHost.viewOrNull(it) != null }
+    }
+    for (slot in present) {
         val web = webHost.viewOrNull(slot) ?: continue
-        val front = visible && slot == frontSlot
+        val onTop = visible && slot == frontSlot
         key(slot) {
             AndroidView(
                 factory = {
@@ -195,18 +202,8 @@ private fun WebSlots(
                     web
                 },
                 update = { view ->
-                    view.visibility = if (front) View.VISIBLE else View.INVISIBLE
-                    val marker = if (front) webRevision else -webRevision - 1
-                    if (view.tag != marker) {
-                        val becameVisible = front && view.tag != webRevision
-                        view.tag = marker
-                        if (becameVisible) {
-                            view.post {
-                                view.requestLayout()
-                                view.invalidate()
-                            }
-                        }
-                    }
+                    view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                    if (onTop) view.post { view.bringToFront() }
                 },
                 onRelease = { view ->
                     (view.parent as? ViewGroup)?.removeView(view)

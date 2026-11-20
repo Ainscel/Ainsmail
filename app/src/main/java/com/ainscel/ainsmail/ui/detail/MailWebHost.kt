@@ -35,8 +35,6 @@ class MailWebHost private constructor() {
         return try {
             val web = WebView(uiContext)
             web.setBackgroundColor(Color.WHITE)
-            // 静态正文走普通 onDraw。硬件层在不可见时画不出缓冲，切到前面仍是空白。
-            web.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             web.settings.apply {
                 javaScriptEnabled = false
                 allowFileAccess = false

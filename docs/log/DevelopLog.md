@@ -477,3 +477,12 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 两份改为放在正文区同一位置、同一尺寸。隐藏的那份只设为不可见。创建时用软件层绘制，并打开屏外预光栅。
 - 正文改为 `loadDataWithBaseURL(null, ...)`，不再用解析不了的 https 基址。还没挂上窗口或宽度为 0 时等一次布局再载。
 - `:app:testDebugUnitTest` 全部通过。
+
+## 2026-11-20 13:45
+
+修宽屏换信后正文空白，以及 WebView 滚动掉帧。
+
+- 宽屏换信会拆掉正文组合，WebView 被从窗口摘下，软件层的画面一起丢掉。正文 route 的 `contentKey` 固定为 `mail-detail`，换信改为就地替换，组合和 WebView 都留着。
+- 去掉软件绘制，滚动回到硬件合成。看原版式时两份叠在同一位置，当前这份盖在上面，下一封在下面画完再换。看 Markdown 时两份不可见。
+- 正文组合不再随邮件拆掉，Markdown 滚动按邮件 id 归零。
+- `:app:testDebugUnitTest` 全部通过。
