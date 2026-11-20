@@ -37,6 +37,7 @@ class BodyCleanTest {
         )
         assertTrue(html.contains("你好"))
         assertTrue(html.contains("点我"))
+        assertTrue(html.contains("color:red"))
         assertFalse(html.contains("onclick"))
         assertFalse(html.contains("javascript"))
         assertFalse(html.contains("alert"))
@@ -131,6 +132,45 @@ class BodyCleanTest {
         assertTrue(prepared.markdown.contains("第二行"))
         assertTrue(prepared.markdown.contains("第二段"))
         assertEquals(prepared.preview, previewFromMarkdown(prepared.markdown))
+    }
+
+    @Test
+    fun keepsLayoutAndDropsLoadingStyles() {
+        val html = sanitizeMailHtml(
+            """
+            <table width="600" cellpadding="8" bgcolor="#f6f6f6">
+              <tr><td colspan="2" align="center" style="color:#333333;padding:12px;background-image:url(https://evil.example/a.png);font-size:18px">
+                <font face="Arial" color="#112233">标题</font>
+              </td></tr>
+            </table>
+            <p style="behavior:url(x);color:expression(alert(1));text-align:right">靠右</p>
+            """.trimIndent(),
+        )
+        assertTrue(html.contains("width=\"600\""))
+        assertTrue(html.contains("cellpadding=\"8\""))
+        assertTrue(html.contains("colspan=\"2\""))
+        assertTrue(html.contains("align=\"center\""))
+        assertTrue(html.contains("color:#333333"))
+        assertTrue(html.contains("padding:12px"))
+        assertTrue(html.contains("font-size:18px"))
+        assertTrue(html.contains("face=\"Arial\""))
+        assertTrue(html.contains("#112233"))
+        assertTrue(html.contains("text-align:right"))
+        assertTrue(html.contains("标题"))
+        assertTrue(html.contains("靠右"))
+        assertFalse(html.contains("url("))
+        assertFalse(html.contains("expression"))
+        assertFalse(html.contains("evil.example"))
+        assertFalse(html.contains("alert"))
+    }
+
+    @Test
+    fun dropsAttributeSameColor() {
+        val html = sanitizeMailHtml(
+            """<table bgcolor="#ffffff"><tr><td><font color="white">藏词</font>正文</td></tr></table>""",
+        )
+        assertFalse(html.contains("藏词"))
+        assertTrue(html.contains("正文"))
     }
 
     @Test
