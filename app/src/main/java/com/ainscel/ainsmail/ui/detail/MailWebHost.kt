@@ -46,6 +46,9 @@ class MailWebHost private constructor() {
                 domStorageEnabled = false
                 setGeolocationEnabled(false)
                 offscreenPreRaster = true
+                // 布局宽度跟 View 走。打开 wide viewport 会按整屏排，分栏时画出内容栏。
+                useWideViewPort = false
+                loadWithOverviewMode = false
                 blockNetworkLoads = false
                 blockNetworkImage = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -216,14 +219,17 @@ class MailWebHost private constructor() {
     }
 }
 
-/** 片段包成一页。底部空出圆形按钮，样式表不进落盘文件。 */
+/**
+ * 片段包成一页。样式表不进落盘文件。
+ * 不写 viewport 宽度。写了 device-width 时，分栏里的布局宽度会变成整屏，表格就画出内容栏。
+ * 底部不再留按钮空位，按钮在 WebView 外面。
+ */
 private fun document(html: String): String = buildString {
-    append("<!DOCTYPE html><html><head>")
-    append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-    append("<style>")
-    append("html,body{margin:0;background:#fff;color:#1b1b1b;}")
-    append("body{padding:16px 20px 188px;font-size:16px;line-height:1.5;overflow-wrap:anywhere;}")
-    append("img{max-width:100%;height:auto;}")
+    append("<!DOCTYPE html><html><head><style>")
+    append("html,body{margin:0;background:#fff;color:#1b1b1b;overflow-x:hidden;}")
+    append("body{padding:16px 20px;font-size:16px;line-height:1.5;overflow-wrap:anywhere;}")
+    append("img,table,td{max-width:100%;}")
+    append("img{height:auto;}")
     append("a{color:#1a73e8;}")
     append("</style></head><body>")
     append(html)

@@ -25,6 +25,7 @@ import com.ainscel.ainsmail.ui.settings.SettingsHomePane
 import com.ainscel.ainsmail.ui.settings.SettingsSection
 import com.ainscel.ainsmail.ui.settings.SettingsSectionPane
 import com.ainscel.ainsmail.ui.shell.OverlayController
+import com.ainscel.ainsmail.ui.shell.PageSurface
 import kotlinx.coroutines.CoroutineScope
 
 @Composable
@@ -59,72 +60,82 @@ internal fun MailNavHost(
             entry<MailListRoute>(
                 metadata = TwoPaneStrategy.primaryPane(PrimaryEmpty.Detail),
             ) {
-                val actions = remember(mailbox, backStack, overlay, scope) {
-                    MailListActions(
-                        onIntent = mailbox::onIntent,
-                        onOpenMail = { id -> openMail(backStack, id) },
-                        onCompose = { backStack.add(ComposeRoute()) },
-                        onOpenOverlay = { overlay.open(scope) },
+                PageSurface {
+                    val actions = remember(mailbox, backStack, overlay, scope) {
+                        MailListActions(
+                            onIntent = mailbox::onIntent,
+                            onOpenMail = { id -> openMail(backStack, id) },
+                            onCompose = { backStack.add(ComposeRoute()) },
+                            onOpenOverlay = { overlay.open(scope) },
+                        )
+                    }
+                    MailListPane(
+                        place = mailbox.place,
+                        list = mailbox.list,
+                        openMailId = backStack.filterIsInstance<MailDetailRoute>().lastOrNull()?.mailId,
+                        actions = actions,
+                        onScrollActive = onScrollActive,
                     )
                 }
-                MailListPane(
-                    place = mailbox.place,
-                    list = mailbox.list,
-                    openMailId = backStack.filterIsInstance<MailDetailRoute>().lastOrNull()?.mailId,
-                    actions = actions,
-                    onScrollActive = onScrollActive,
-                )
             }
             entry<MailDetailRoute>(
                 clazzContentKey = { _ -> DETAIL_CONTENT_KEY },
                 metadata = TwoPaneStrategy.secondaryPane(),
             ) { route ->
-                LaunchedEffect(route.mailId) { mailbox.onMailOpened(route.mailId) }
-                MailDetailPane(
-                    mailId = route.mailId,
-                    detail = mailbox.detail(route.mailId),
-                    webHost = webHost,
-                    webRevision = mailbox.webRevision,
-                    onOriginalLayout = { mailbox.requestOriginal(route.mailId) },
-                    onImages = { mailbox.requestImages(route.mailId) },
-                    onEdit = { onUnavailable(UnavailableKind.Edit) },
-                    onDelete = {
-                        mailbox.perform(MailboxIntent.DeleteMail(route.mailId))
-                        backStack.removeAll { it is MailDetailRoute }
-                    },
-                )
+                PageSurface {
+                    LaunchedEffect(route.mailId) { mailbox.onMailOpened(route.mailId) }
+                    MailDetailPane(
+                        mailId = route.mailId,
+                        detail = mailbox.detail(route.mailId),
+                        webHost = webHost,
+                        webRevision = mailbox.webRevision,
+                        onOriginalLayout = { mailbox.requestOriginal(route.mailId) },
+                        onImages = { mailbox.requestImages(route.mailId) },
+                        onEdit = { onUnavailable(UnavailableKind.Edit) },
+                        onDelete = {
+                            mailbox.perform(MailboxIntent.DeleteMail(route.mailId))
+                            backStack.removeAll { it is MailDetailRoute }
+                        },
+                    )
+                }
             }
             entry<SettingsHomeRoute>(
                 metadata = TwoPaneStrategy.primaryPane(PrimaryEmpty.Settings),
             ) {
-                SettingsHomePane(
-                    selected = backStack.filterIsInstance<SettingsSectionRoute>().lastOrNull()?.section,
-                    onBack = {
-                        backStack.removeAll {
-                            it is SettingsHomeRoute || it is SettingsSectionRoute
-                        }
-                    },
-                    onOpen = { section -> openSettingsSection(backStack, section) },
-                )
+                PageSurface {
+                    SettingsHomePane(
+                        selected = backStack.filterIsInstance<SettingsSectionRoute>().lastOrNull()?.section,
+                        onBack = {
+                            backStack.removeAll {
+                                it is SettingsHomeRoute || it is SettingsSectionRoute
+                            }
+                        },
+                        onOpen = { section -> openSettingsSection(backStack, section) },
+                    )
+                }
             }
             entry<SettingsSectionRoute>(metadata = TwoPaneStrategy.secondaryPane()) { route ->
-                SettingsSectionPane(
-                    section = route.section,
-                    book = book,
-                    secrets = secrets,
-                    display = display,
-                    accounts = mailbox.savedAccounts,
-                    reauthAccountIds = mailbox.reauthAccountIds,
-                    onRelogin = onRelogin,
-                    onClearMailCache = mailbox::clearMailCache,
-                    onBack = { backStack.removeLastOrNull() },
-                )
+                PageSurface {
+                    SettingsSectionPane(
+                        section = route.section,
+                        book = book,
+                        secrets = secrets,
+                        display = display,
+                        accounts = mailbox.savedAccounts,
+                        reauthAccountIds = mailbox.reauthAccountIds,
+                        onRelogin = onRelogin,
+                        onClearMailCache = mailbox::clearMailCache,
+                        onBack = { backStack.removeLastOrNull() },
+                    )
+                }
             }
             entry<ComposeRoute> { route ->
-                ComposePlaceholder(
-                    replySubject = route.mailId?.let(mailbox::subjectOf),
-                    onBack = { backStack.removeLastOrNull() },
-                )
+                PageSurface {
+                    ComposePlaceholder(
+                        replySubject = route.mailId?.let(mailbox::subjectOf),
+                        onBack = { backStack.removeLastOrNull() },
+                    )
+                }
             }
         },
     )

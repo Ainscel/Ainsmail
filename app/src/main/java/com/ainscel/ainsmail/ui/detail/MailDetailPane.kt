@@ -36,7 +36,6 @@ import com.ainscel.ainsmail.ui.shell.MailCapsuleHeight
 import com.ainscel.ainsmail.ui.shell.MailChromeInset
 import com.ainscel.ainsmail.ui.shell.MailRoundButton
 import com.ainscel.ainsmail.ui.shell.SplitFullscreenButton
-import com.ainscel.ainsmail.ui.shell.holdWidthUntilSettled
 
 private val DetailActionGap = 8.dp
 
@@ -97,7 +96,12 @@ fun MailDetailPane(
                     .padding(top = 16.dp),
             ) {
                 // 两份都按正文区的尺寸测量。原版式时叠在一起，当前这份盖住正在载的那份。
-                Box(Modifier.fillMaxSize().holdWidthUntilSettled()) {
+                // 底部让出圆形按钮，WebView 不再盖住它们。
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(bottom = if (showHtml) actionClearance(detail) else 0.dp),
+                ) {
                     WebSlots(
                         webHost = webHost,
                         webRevision = webRevision,
@@ -193,20 +197,29 @@ private fun WebSlots(
         val onTop = visible && slot == frontSlot
         key(slot) {
             AndroidView(
-                factory = {
+                factory = { context ->
+                    val frame = FrameLayout(context).apply {
+                        clipChildren = true
+                        clipToPadding = true
+                    }
                     (web.parent as? ViewGroup)?.removeView(web)
-                    web.layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    frame.addView(
+                        web,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
                     )
-                    web
+                    frame
                 },
-                update = { view ->
-                    view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-                    if (onTop) view.post { view.bringToFront() }
+                update = { frame ->
+                    val shown = if (visible) View.VISIBLE else View.INVISIBLE
+                    frame.visibility = shown
+                    frame.getChildAt(0)?.visibility = shown
+                    if (onTop) frame.bringToFront()
                 },
-                onRelease = { view ->
-                    (view.parent as? ViewGroup)?.removeView(view)
+                onRelease = { frame ->
+                    frame.removeAllViews()
                 },
                 modifier = Modifier.fillMaxSize(),
             )

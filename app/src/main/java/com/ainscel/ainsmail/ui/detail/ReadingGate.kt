@@ -15,6 +15,7 @@ class ReadingGate {
         val mailId: String,
         val force: Boolean,
         val ticket: Int,
+        val immediate: Boolean = false,
     )
 
     sealed interface Action {
@@ -33,13 +34,28 @@ class ReadingGate {
     private var originalBusy = false
     private var pending: Pending? = null
     private var tickets = 0
+    /** 当前没有网页在前时，下一封载进这一槽，避免盖掉刚撤下的那一份。 */
+    private var loadSlot = 0
 
     val frontSlot: Int? get() = front
     val isOriginalBusy: Boolean get() = originalBusy
     val showingHtml: Boolean get() = front != null
     val pendingMailId: String? get() = pending?.mailId
 
-    /** 打开一封。槽里已经有它就直接换上，否则钉在 Markdown，或留给隐藏槽去载。 */
+    /**
+     * 用户刚打开的这一封，两个槽都已经在，下一件就是载入。
+     * 创建槽、原版式和图片的预载不走这条，那些仍等空闲窗口。
+     */
+    fun pendingImmediateLoad(): Boolean {
+        val target = pending ?: return false
+        return target.immediate && bothCreated()
+    }
+
+    /**
+     * 打开一封。槽里已经有它就直接换上。
+     * 还没有时先撤下当前网页，这封的文字马上出来，网页等隐藏槽载完再换。
+     * 两份都还没建好才钉在 Markdown。
+     */
     fun onOpen(id: String) {
         if (openId == id) return
         openId = id
@@ -49,10 +65,11 @@ class ReadingGate {
             return
         }
         if (front != null || bothCreated()) {
-            // 两份已经能用，或正在看其中一份：新的一封交给隐藏槽，不钉在 Markdown。
             pinned = false
             originalBusy = false
-            pending = Pending(id, force = false, ticket = ++tickets)
+            front?.let { loadSlot = 1 - it }
+            front = null
+            pending = Pending(id, force = false, ticket = ++tickets, immediate = true)
         } else {
             pinned = true
             originalBusy = false
@@ -149,6 +166,7 @@ class ReadingGate {
         front = null
         pending = null
         originalBusy = false
+        loadSlot = 0
     }
 
     /** 两份一起丢掉。正开着的那封回到 Markdown，空闲重建也不会自动换上。 */
@@ -160,6 +178,7 @@ class ReadingGate {
         front = null
         pending = null
         originalBusy = false
+        loadSlot = 0
         if (openId != null) pinned = true
     }
 
@@ -170,7 +189,7 @@ class ReadingGate {
         return index.takeIf { it >= 0 }
     }
 
-    private fun hiddenSlot(): Int = front?.let { 1 - it } ?: 0
+    private fun hiddenSlot(): Int = front?.let { 1 - it } ?: loadSlot
 
     private fun show(slot: Int) {
         front = slot

@@ -57,16 +57,19 @@ class ReadingGateTest {
     }
 
     @Test
-    fun switchingWhileHtmlKeepsTheFrontUntilTheOtherSlotLoads() {
+    fun switchingWhileHtmlDropsTheFrontAndLoadsImmediately() {
         val gate = shown("a")
         gate.onOpen("b")
-        assertEquals(0, gate.frontSlot)
+        assertNull(gate.frontSlot)
+        assertEquals("b", gate.pendingMailId)
+        assertTrue(gate.pendingImmediateLoad())
         val load = gate.nextAction() as ReadingGate.Action.Load
         assertEquals(1, load.slot)
         assertEquals("b", load.mailId)
         assertTrue(gate.onLoadStarted(1, load.ticket))
         assertEquals(ReadingGate.LoadResult.Shown, gate.onLoadFinished(1, "b", ok = true))
         assertEquals(1, gate.frontSlot)
+        assertFalse(gate.pendingImmediateLoad())
     }
 
     @Test
@@ -74,14 +77,26 @@ class ReadingGateTest {
         val gate = shown("a")
         gate.onOpen("b")
         val loadB = gate.nextAction() as ReadingGate.Action.Load
-        assertTrue(gate.onLoadStarted(1, loadB.ticket))
+        assertTrue(gate.onLoadStarted(loadB.slot, loadB.ticket))
         gate.onOpen("c")
-        assertEquals(0, gate.frontSlot)
-        assertEquals(ReadingGate.LoadResult.Ignored, gate.onLoadFinished(1, "b", ok = true))
-        assertEquals(0, gate.frontSlot)
+        assertNull(gate.frontSlot)
+        assertEquals("c", gate.pendingMailId)
+        assertEquals(ReadingGate.LoadResult.Ignored, gate.onLoadFinished(loadB.slot, "b", ok = true))
+        assertNull(gate.frontSlot)
         val loadC = gate.nextAction() as ReadingGate.Action.Load
-        assertEquals(1, loadC.slot)
+        assertEquals(loadB.slot, loadC.slot)
         assertEquals("c", loadC.mailId)
+        assertTrue(gate.pendingImmediateLoad())
+    }
+
+    @Test
+    fun originalLayoutLoadWaitsForAnIdleWindow() {
+        val gate = ReadingGate()
+        gate.onOpen("a")
+        gate.onCreateSucceeded(0)
+        gate.onCreateSucceeded(1)
+        assertEquals(ReadingGate.Original.Busy, gate.requestOriginal())
+        assertFalse(gate.pendingImmediateLoad())
     }
 
     @Test

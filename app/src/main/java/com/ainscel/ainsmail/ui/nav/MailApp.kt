@@ -198,8 +198,11 @@ fun MailApp(modifier: Modifier = Modifier) {
     }
     LaunchedEffect(interactionBusy, mailbox.webRevision) {
         if (interactionBusy) return@LaunchedEffect
-        delay(MailWebHost.IDLE_MS)
-        if (interactionBusy) return@LaunchedEffect
+        // 刚打开的这一封马上载。创建 WebView，以及原版式和图片的预载，仍等半秒。
+        if (!mailbox.webLoadIsImmediate()) {
+            delay(MailWebHost.IDLE_MS)
+            if (interactionBusy) return@LaunchedEffect
+        }
         when (val action = mailbox.nextIdleAction()) {
             null -> Unit
             is ReadingGate.Action.Create -> {

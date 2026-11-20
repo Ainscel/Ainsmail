@@ -252,7 +252,7 @@ class MailboxViewModel(
     /**
      * 打开一封真信。已经洗好就读 Markdown；还没有就把这一封插到队首。
      * 这一轮失败就停在失败文案上，过一会儿再试。登录过期则等到重新登录。
-     * 槽里已经有这封时直接用 WebView，否则先钉在 Markdown。
+     * 槽里已经有这封时直接用 WebView。否则先撤下当前网页，这封的文字先出来。
      */
     fun onMailOpened(id: String) {
         if (showingSamples) return
@@ -343,6 +343,9 @@ class MailboxViewModel(
     fun isBodyFailed(): Boolean = openedId != null && bodyPhase == BodyPhase.Failed
 
     fun isBodyReady(): Boolean = openedId != null && bodyPhase == BodyPhase.Ready
+
+    /** 用户刚打开的这封已经能载，不必再等半秒。创建和原版式预载不算。 */
+    fun webLoadIsImmediate(): Boolean = gate.pendingImmediateLoad()
 
     /** 空闲窗口问下一件。隐藏槽里已经是这封时会直接换上，不再载。 */
     fun nextIdleAction(): ReadingGate.Action? {
