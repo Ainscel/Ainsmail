@@ -88,6 +88,17 @@ class MailLocalStore(
         }
     }
 
+    /**
+     * 删掉已下载的正文，并清掉处理标记和预览。
+     * 信头、已读和归档标记留着，之后按未处理重新获取。
+     */
+    suspend fun clearMailCache() = writes.withLock {
+        withContext(io) {
+            bodies.deleteAll()
+            dao.clearAllBodies()
+        }
+    }
+
     /** 删掉该账号的信头、游标和正文文件。调用方不要传空列表。 */
     suspend fun deleteAccounts(accountIds: List<String>) {
         if (accountIds.isEmpty()) return

@@ -11,5 +11,6 @@ enum class SettingsSection(@param:StringRes @get:StringRes val label: Int) {
     Display(R.string.settings_display),
     Notifications(R.string.settings_notifications),
     Privacy(R.string.settings_privacy),
+    Storage(R.string.settings_storage),
     Secrets(R.string.settings_secrets),
 }

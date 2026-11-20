@@ -22,6 +22,25 @@ class ReadingGateTest {
     }
 
     @Test
+    fun clearingCacheDropsTheVisibleHtmlWithoutForgettingTheSlots() {
+        val gate = ReadingGate()
+        gate.onOpen("a")
+        gate.onCreateSucceeded(0)
+        gate.onCreateSucceeded(1)
+        gate.requestOriginal()
+        val load = gate.nextAction() as ReadingGate.Action.Load
+        assertTrue(gate.onLoadStarted(load.slot, load.ticket))
+        gate.onLoadFinished(load.slot, "a", ok = true)
+        assertTrue(gate.showingHtml)
+        gate.onCacheCleared()
+        assertFalse(gate.showingHtml)
+        assertNull(gate.nextAction())
+        gate.onOpen("b")
+        val next = gate.nextAction() as ReadingGate.Action.Load
+        assertEquals("b", next.mailId)
+    }
+
+    @Test
     fun switchingAfterBothSlotsExistSchedulesTheNewMail() {
         val gate = ReadingGate()
         gate.onOpen("a")

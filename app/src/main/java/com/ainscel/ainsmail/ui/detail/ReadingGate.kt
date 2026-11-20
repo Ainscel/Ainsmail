@@ -137,6 +137,20 @@ class ReadingGate {
         return LoadResult.Shown
     }
 
+    /**
+     * 正文文件已经删掉。两份实例还在，但槽里记的那封作废。
+     * 正显示的原版式先撤下，避免继续画已经删除的内容。
+     */
+    fun onCacheCleared() {
+        slots[0] = slots[0].copy(mailId = null, loading = false)
+        slots[1] = slots[1].copy(mailId = null, loading = false)
+        startedTicket[0] = -1
+        startedTicket[1] = -1
+        front = null
+        pending = null
+        originalBusy = false
+    }
+
     /** 两份一起丢掉。正开着的那封回到 Markdown，空闲重建也不会自动换上。 */
     fun onReleased() {
         slots[0] = Slot()

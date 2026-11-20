@@ -55,6 +55,11 @@ class BodyFiles(private val filesDir: File) {
         return StoredHtml(html, htmlAllowsImages(html))
     }
 
+    /** 删掉全部正文目录。账号和信头不在这里。 */
+    fun deleteAll() {
+        File(filesDir, "mail").deleteRecursively()
+    }
+
     fun deleteAccount(accountId: String) {
         if (!safeSegment(accountId)) return
         File(filesDir, "mail/$accountId").deleteRecursively()

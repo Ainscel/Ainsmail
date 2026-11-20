@@ -79,6 +79,7 @@ class MailboxViewModel(
     private val pushSeen: suspend (List<String>) -> Unit,
     private val persistMails: suspend (List<Mail>) -> Unit,
     private val forgetAccounts: suspend (List<String>) -> Unit,
+    private val clearStoredMail: suspend () -> Unit,
     private val bodyWash: BodyWash,
     private val display: DisplayPreferences,
     private val io: CoroutineDispatcher,
@@ -375,6 +376,29 @@ class MailboxViewModel(
     /** 票号过期，下一轮空闲再看最新一封。 */
     fun retryWebIdle() {
         webRevision++
+    }
+
+    /**
+     * 删掉本机已下载的正文。列表和账号留着。
+     * 正打开的那封回到等待，并重新获取。
+     */
+    suspend fun clearMailCache() {
+        clearStoredMail()
+        if (showingSamples) return
+        gate.onCacheCleared()
+        cachedHtml = null
+        cachedHtmlId = null
+        markdownText = null
+        imagesKnown = false
+        imagesAllowed = false
+        imagesBusy = false
+        bodyPhase = BodyPhase.Waiting
+        syncReader()
+        webRevision++
+        resumeBody()
+        val id = openedId ?: return
+        openJob?.cancel()
+        openJob = viewModelScope.launch { loadOpenedBody(id) }
     }
 
     /** 两份一起释放。正开着的那封回到 Markdown，重建后也不自动换上。 */
@@ -728,6 +752,7 @@ class MailboxViewModel(
             pushSeen: suspend (List<String>) -> Unit,
             persistMails: suspend (List<Mail>) -> Unit,
             forgetAccounts: suspend (List<String>) -> Unit,
+            clearStoredMail: suspend () -> Unit,
             bodyWash: BodyWash,
             display: DisplayPreferences,
             io: CoroutineDispatcher,
@@ -746,6 +771,7 @@ class MailboxViewModel(
                         pushSeen,
                         persistMails,
                         forgetAccounts,
+                        clearStoredMail,
                         bodyWash,
                         display,
                         io,

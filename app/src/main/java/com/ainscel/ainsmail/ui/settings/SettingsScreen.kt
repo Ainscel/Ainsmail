@@ -47,6 +47,7 @@ fun SettingsSectionPane(
     accounts: List<Account>,
     reauthAccountIds: Set<String>,
     onRelogin: (Account) -> Unit,
+    onClearMailCache: suspend () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -95,6 +96,12 @@ fun SettingsSectionPane(
                 modifier = modifier,
             )
         }
+        SettingsSection.Storage -> StorageSettings(
+            title = title,
+            onClear = onClearMailCache,
+            onBack = onBack,
+            modifier = modifier,
+        )
         SettingsSection.Notifications,
         SettingsSection.Privacy,
         -> EmptySettingsSection(title = title, onBack = onBack, modifier = modifier)

@@ -113,6 +113,11 @@
     <string name="settings_week_date_relative">按照相对关系显示</string>
     <string name="settings_notifications">通知</string>
     <string name="settings_privacy">隐私</string>
+    <string name="settings_storage">存储</string>
+    <string name="settings_clear_mail_cache">清除本地邮件缓存</string>
+    <string name="settings_clear_mail_cache_hint">删除这台设备上已下载的正文。邮件列表还在，之后会重新获取。</string>
+    <string name="settings_clear_mail_cache_body">已下载的正文会被删掉，并在之后重新获取。邮件列表和登录不会清除。</string>
+    <string name="settings_clear_mail_cache_done">本地邮件缓存已清除</string>
     <string name="settings_secrets">密钥</string>
     <string name="settings_empty">这里还没有内容</string>
     <string name="settings_pick">选择一个栏目</string>

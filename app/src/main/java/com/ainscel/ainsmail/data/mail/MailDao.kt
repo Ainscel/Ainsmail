@@ -219,6 +219,14 @@ interface MailDao {
 
     @Query(
         """
+        UPDATE mail_headers
+        SET bodyRelativePath = '', bodyProcessedAt = NULL, preview = ''
+        """,
+    )
+    suspend fun clearAllBodies()
+
+    @Query(
+        """
         SELECT id FROM mail_headers
         WHERE bodyProcessedAt IS NULL AND locallyDeleted = 0
         ORDER BY timeMillis DESC

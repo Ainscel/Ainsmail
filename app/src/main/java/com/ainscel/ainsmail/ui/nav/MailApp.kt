@@ -109,6 +109,7 @@ fun MailApp(modifier: Modifier = Modifier) {
             pushSeen = liveSync::pushSeen,
             persistMails = mailStore::persistLocalMails,
             forgetAccounts = firstSync::forgetAccounts,
+            clearStoredMail = mailStore::clearMailCache,
             bodyWash = bodyWash,
             display = display,
             io = Dispatchers.IO,

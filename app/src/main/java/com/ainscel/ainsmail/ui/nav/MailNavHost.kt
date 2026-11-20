@@ -116,6 +116,7 @@ internal fun MailNavHost(
                     accounts = mailbox.savedAccounts,
                     reauthAccountIds = mailbox.reauthAccountIds,
                     onRelogin = onRelogin,
+                    onClearMailCache = mailbox::clearMailCache,
                     onBack = { backStack.removeLastOrNull() },
                 )
             }

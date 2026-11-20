@@ -58,6 +58,20 @@ class BodyFilesTest {
     }
 
     @Test
+    fun deleteAllRemovesEveryAccount() {
+        val root = newRoot()
+        val files = BodyFiles(root)
+        val first = bodyRelativeDir("account-1", "Inbox", "account-1:Inbox:1")
+        val second = bodyRelativeDir("account-2", "Inbox", "account-2:Inbox:2")
+        files.write(first, "<p>甲</p>", "甲")
+        files.write(second, "<p>乙</p>", "乙")
+        files.deleteAll()
+        assertNull(files.readMarkdown(first))
+        assertNull(files.readMarkdown(second))
+        assertFalse(File(root, "mail").exists())
+    }
+
+    @Test
     fun deleteDirRemovesOneMail() {
         val root = newRoot()
         val files = BodyFiles(root)
