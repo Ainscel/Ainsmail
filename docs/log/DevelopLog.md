@@ -554,3 +554,11 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 删除 `MailWebHost.kt`、`ReadingGate.kt`、`ReadingGateTest.kt`，清理 `MailDetailPane`、`MailboxViewModel`、`MailApp`、`MailNavHost`、`MailboxUiState`、`MailboxNoticeEffect` 中双槽与空闲轮询耦合代码。
 - 完整保留混在 3.2 期间提交的非 3.2 成果：`PageSurface` 页面底色防透字、设置存储栏目清除本地邮件缓存、`BodyClean` 保留行内排版、Markdown 可点链接（`ReadingMarkdown` / `ReadingPieces` / `ExternalLink`）以及数据层 `readHtml` / `reloadImages`。
 - 更新 `docs/prd/需求文档.md` 第 8.1、9、11.2、13、14 节及 `docs/tasks/DevelopTask.md`：改为单复用 WebView（`MutableContextWrapper` 绑定 Activity）+ `postVisualStateCallback` 首帧确认 + 宽表格自适应缩放 + 独立阅读器状态协调；并在 3.1 补记 `ImapTextFetch.readLimited` 循环读防截断与 `<style>` 安全清洗保留两项待修。
+
+## 2026-12-13 05:27
+
+完成 Task 3.1 两项修复：IMAP 文本流防截断与安全 `<style>` 样式表保留。
+
+- 修复 `ImapTextFetch.kt`：`readLimited` 改为 `readLimitedChars` 循环按 8KB 小块读取直到 EOF 或 500,000 字符上限，避免网络分块流只返回第一块就截断长邮件，同时避免短邮件一次性分配 1MB 字符数组；新增 `ImapTextFetchTest`。
+- 新增 `CssSanitizer.kt` 线性扫描 CSS 清洗器，升级 `BodyClean.kt`：用 `Jsoup.parse` 统一提取 `<head>` 与 `<body>` 中的 `<style>`，保留布局与 `@media` / `@supports` 响应式规则，拦截 `@import`、`@font-face`、`url()`、`image-set()`、`expression()`、`javascript:`、反斜杠转义绕过、`position:fixed` 与 `</style>` 闭合逃逸；行内样式复用同一安全值校验；Markdown 提取跳过 `<style>`，不把 CSS 泄露进正文或预览；补充 `BodyCleanTest`。
+- `:app:testDebugUnitTest` 与 `:app:compileDebugKotlin` 全部通过。

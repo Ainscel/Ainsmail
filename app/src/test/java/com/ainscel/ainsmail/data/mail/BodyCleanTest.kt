@@ -223,4 +223,67 @@ class BodyCleanTest {
         assertFalse(preview.contains("https://"))
         assertFalse(preview.contains("\n"))
     }
+
+    @Test
+    fun keepsSanitizedHeadAndBodyStyleSheetsWithoutLeakingToMarkdown() {
+        val source = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <style>
+                /* 注释 */
+                @import url("https://evil.example/a.css");
+                @font-face { font-family: Bad; src: url("https://evil.example/f.woff2"); }
+                .card { color: #222; padding: 16px; background-image: url(https://evil.example/bg.png); }
+                .banner { position: fixed; top: 0; font-weight: bold; }
+                .sneaky { background: u\72l(https://evil.example/t.gif); width: 100%; }
+                .expr { width: \65xpression(alert(1)); border-radius: 8px; }
+                @media only screen and (max-width: 600px) {
+                  .card > p { width: 100% !important; font-size: 14px; }
+                }
+              </style>
+            </head>
+            <body>
+              <div class="card"><p>带样式正文</p></div>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val prepared = prepareMailBody(html = source, plain = null)
+        assertTrue(prepared.html.contains("<style>"))
+        assertTrue(prepared.html.contains(".card{color:#222;padding:16px}"))
+        assertTrue(prepared.html.contains(".banner{top:0;font-weight:bold}"))
+        assertTrue(prepared.html.contains(".sneaky{width:100%}"))
+        assertTrue(prepared.html.contains(".expr{border-radius:8px}"))
+        assertTrue(prepared.html.contains("@media only screen and (max-width: 600px){.card > p{width:100% !important;font-size:14px}}"))
+        assertFalse(prepared.html.contains("@import"))
+        assertFalse(prepared.html.contains("@font-face"))
+        assertFalse(prepared.html.contains("evil.example"))
+        assertFalse(prepared.html.contains("position:fixed"))
+        assertFalse(prepared.html.contains("expression"))
+        assertFalse(prepared.html.contains("alert"))
+
+        assertEquals("带样式正文", prepared.markdown)
+        assertEquals(prepared.markdown, mailHtmlToMarkdown(prepared.html))
+        assertEquals("带样式正文", prepared.preview)
+    }
+
+    @Test
+    fun blocksStyleCloseEscapeAndInlineEscapedUrl() {
+        val css = sanitizeStylesheet(""".a { content: "</style><script>alert(1)</script>"; color: blue; }""")
+        assertEquals(".a{color:blue}", css)
+        assertFalse(css.contains("</style"))
+        assertFalse(css.contains("<script"))
+
+        val source = """
+            <style>.a { content: "</style><script>alert(1)</script>"; }</style>
+            <p style="background: u\72l(https://evil.example/p.png); color: green">安全文本</p>
+        """.trimIndent()
+        val safe = sanitizeMailHtml(source)
+        assertTrue(safe.contains("color:green"))
+        assertTrue(safe.contains("安全文本"))
+        assertFalse(safe.contains("<script"))
+        assertFalse(safe.contains("alert"))
+        assertFalse(safe.contains("evil.example"))
+    }
 }

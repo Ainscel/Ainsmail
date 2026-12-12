@@ -6,6 +6,7 @@ import jakarta.mail.Store
 import jakarta.mail.UIDFolder
 import jakarta.mail.internet.ContentType
 import jakarta.mail.internet.MimeUtility
+import java.io.Reader
 import java.nio.charset.Charset
 import org.eclipse.angus.mail.imap.IMAPMessage
 
@@ -18,6 +19,7 @@ sealed interface TextBodyFetch {
 }
 
 private const val MAX_TEXT_CHARS = 500_000
+private const val READ_CHUNK_CHARS = 8_192
 private const val MAX_PART_DEPTH = 8
 
 /**
@@ -86,11 +88,26 @@ private fun isAttachment(part: Part): Boolean {
 
 /** 只读开头一段。连接开了分块拉取时，停读就不会把后面的字节再要下来。 */
 private fun readLimited(part: Part): String {
-    part.inputStream.bufferedReader(partCharset(part)).use { reader ->
-        val buffer = CharArray(MAX_TEXT_CHARS)
-        val count = reader.read(buffer)
-        return if (count <= 0) "" else String(buffer, 0, count)
+    return part.inputStream.bufferedReader(partCharset(part)).use { reader ->
+        readLimitedChars(reader, MAX_TEXT_CHARS)
     }
+}
+
+/** 循环读取直到流结束或达到字符上限，避免网络分块流只返回第一块就截断。 */
+internal fun readLimitedChars(reader: Reader, limit: Int = MAX_TEXT_CHARS): String {
+    if (limit <= 0) return ""
+    val chunk = CharArray(minOf(READ_CHUNK_CHARS, limit))
+    val out = StringBuilder()
+    var remaining = limit
+    while (remaining > 0) {
+        val count = reader.read(chunk, 0, minOf(chunk.size, remaining))
+        if (count < 0) break
+        if (count > 0) {
+            out.append(chunk, 0, count)
+            remaining -= count
+        }
+    }
+    return out.toString()
 }
 
 private fun partCharset(part: Part): Charset {

@@ -110,8 +110,8 @@
 - [x] 后台洗未处理邮件。打开还没洗好的信时优先处理这一封，内容区给出平静的等待，列表仍可滑
 - [x] 洗完后用 Markdown 纯文本开头填列表预览。洗完前预览继续为空，不回头改信头拉取
 - [x] IMAP、清洗、写文件不占主线程；失败不抹掉已有文件和信头
-- [ ] IMAP 文本流循环读取到字数上限或 EOF（修复 `ImapTextFetch.readLimited` 单次读取导致长邮件被截断）
-- [ ] 安全 HTML 清洗保留行内排版与经过安全过滤的 `<style>` 样式表（去掉脚本、框架、表单、事件属性、`javascript:`、`@import`、`url()`、`expression()` 及藏字节点），避免现代邮件丢失排版
+- [x] IMAP 文本流循环读取到字数上限或 EOF（修复 `ImapTextFetch.readLimited` 单次读取导致长邮件被截断）
+- [x] 安全 HTML 清洗保留行内排版与经过安全过滤的 `<style>` 样式表（去掉脚本、框架、表单、事件属性、`javascript:`、`@import`、`url()`、`expression()` 及藏字节点），避免现代邮件丢失排版
 
 ### 3.2 阅读与单个复用 WebView
 

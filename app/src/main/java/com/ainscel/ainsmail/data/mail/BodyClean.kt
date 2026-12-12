@@ -11,7 +11,7 @@ internal const val MAIL_PREVIEW_CHARS = 80
 
 private const val IMAGE_PLACEHOLDER = "图片"
 
-/** 整棵丢掉。这里面是可执行内容、外部文档，或样式表文本，不能当成正文留下。 */
+/** 整棵丢掉。这里面是可执行内容、外部文档或媒体插件，不能当成正文留下。 */
 private val DROP_TAGS = setOf(
     "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet",
     "template", "svg", "math", "link", "meta", "base", "title",
@@ -34,10 +34,12 @@ private val SAFE_ATTRS = setOf(
 private val STYLE_PROPERTIES = setOf(
     "color", "background", "font", "line-height",
     "text-align", "text-decoration", "text-indent", "text-transform",
-    "letter-spacing", "word-spacing", "white-space",
+    "letter-spacing", "word-spacing", "white-space", "word-break", "overflow-wrap",
     "margin", "padding", "border", "border-collapse", "border-spacing", "border-radius",
     "width", "min-width", "max-width", "height", "min-height", "max-height",
-    "vertical-align", "display", "list-style", "float", "clear",
+    "box-sizing", "box-shadow", "overflow", "opacity",
+    "vertical-align", "display", "flex", "justify-content", "align-items", "gap",
+    "list-style", "float", "clear",
     "table-layout", "empty-cells", "caption-side",
 )
 
@@ -85,9 +87,9 @@ fun prepareMailBody(html: String?, plain: String?, loadRemoteImages: Boolean = f
         !plain.isNullOrBlank() -> plainTextToHtml(plain)
         else -> return PreparedBody("", "", "")
     }
-    val body = sanitizeFragment(source, loadRemoteImages)
-    val markdown = renderMarkdown(body)
-    return PreparedBody(serialize(body), markdown, previewFromMarkdown(markdown))
+    val sanitized = sanitizeDocument(source, loadRemoteImages)
+    val markdown = renderMarkdown(sanitized.body)
+    return PreparedBody(serialize(sanitized), markdown, previewFromMarkdown(markdown))
 }
 
 /** 按空行分段，段内换行变成 br。先转义，避免纯文本被当成标签。 */
@@ -107,26 +109,46 @@ fun plainTextToHtml(text: String): String {
 }
 
 /**
- * 留下原来的结构和排版。只去掉能执行、能发请求，或用样式把词藏起来的部分。
+ * 留下原来的结构和排版（含安全清洗后的 <style>）。只去掉能执行、能发请求，或用样式把词藏起来的部分。
  */
 fun sanitizeMailHtml(html: String, loadRemoteImages: Boolean = false): String =
-    serialize(sanitizeFragment(html, loadRemoteImages))
+    serialize(sanitizeDocument(html, loadRemoteImages))
 
 /** 只留段落、链接的可见文字和地址、列表文字、图片替代文字或「图片」。 */
 fun mailHtmlToMarkdown(html: String): String =
-    renderMarkdown(Jsoup.parseBodyFragment(html).body())
+    renderMarkdown(Jsoup.parse(html).body())
 
-private fun sanitizeFragment(html: String, loadRemoteImages: Boolean): Element {
-    val body = Jsoup.parseBodyFragment(html).body()
+private class SanitizedDocument(
+    val stylesCss: String,
+    val body: Element,
+)
+
+private fun sanitizeDocument(html: String, loadRemoteImages: Boolean): SanitizedDocument {
+    val doc = Jsoup.parse(html)
+    val styles = extractSafeStyles(doc)
+    val body = doc.body()
     removeHidden(body)
     rewriteImages(body, loadRemoteImages)
     stripTags(body, loadRemoteImages)
-    return body
+    return SanitizedDocument(styles, body)
 }
 
-private fun serialize(body: Element): String {
-    body.ownerDocument()?.outputSettings()?.prettyPrint(false)
-    return body.html()
+/** 从 <head> 与 <body> 统一提取并清洗 <style>，避免完整 HTML 文档里的样式表被丢弃。 */
+private fun extractSafeStyles(root: Element): String {
+    val cleaned = ArrayList<String>()
+    for (style in root.select("style").toList()) {
+        val safe = sanitizeStylesheet(style.data())
+        if (safe.isNotEmpty()) cleaned.add(safe)
+        style.remove()
+    }
+    return cleaned.joinToString("\n")
+}
+
+private fun serialize(sanitized: SanitizedDocument): String {
+    sanitized.body.ownerDocument()?.outputSettings()?.prettyPrint(false)
+    val bodyHtml = sanitized.body.html()
+    if (sanitized.stylesCss.isEmpty()) return bodyHtml
+    return "<style>${sanitized.stylesCss}</style>$bodyHtml"
 }
 
 private fun renderMarkdown(body: Element): String {
@@ -322,10 +344,7 @@ private fun safeStyleProperty(key: String): Boolean {
     return STYLE_PROPERTIES.any { name == it || name.startsWith("$it-") }
 }
 
-private fun safeStyleValue(value: String): Boolean {
-    val lower = value.lowercase()
-    return "url(" !in lower && "expression(" !in lower && "javascript:" !in lower
-}
+private fun safeStyleValue(value: String): Boolean = isSafeCssValue(value)
 
 private fun isSafeHref(href: String): Boolean {
     if (href.isEmpty() || href.any { it.isWhitespace() }) return false
@@ -341,6 +360,7 @@ private fun renderNode(node: Node, builder: StringBuilder) {
     when (node) {
         is TextNode -> appendText(builder, node.text())
         is Element -> when (node.normalName()) {
+            "style", "script", "head", "title", "noscript" -> Unit
             "br" -> builder.append('\n')
             "a" -> renderLink(node, builder)
             "img" -> appendText(builder, node.attr("alt").trim().ifEmpty { IMAGE_PLACEHOLDER })
