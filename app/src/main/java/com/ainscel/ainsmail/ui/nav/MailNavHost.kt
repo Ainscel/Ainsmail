@@ -16,7 +16,6 @@ import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.SecretStore
 import com.ainscel.ainsmail.ui.detail.ComposePlaceholder
 import com.ainscel.ainsmail.ui.detail.MailDetailPane
-import com.ainscel.ainsmail.ui.detail.MailWebHost
 import com.ainscel.ainsmail.ui.list.MailListActions
 import com.ainscel.ainsmail.ui.list.MailListPane
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
@@ -42,7 +41,6 @@ internal fun MailNavHost(
     onUnavailable: (UnavailableKind) -> Unit,
     onExit: () -> Unit,
     onScrollActive: (Boolean) -> Unit = {},
-    webHost: MailWebHost,
     modifier: Modifier = Modifier,
 ) {
     NavDisplay(
@@ -87,10 +85,7 @@ internal fun MailNavHost(
                     MailDetailPane(
                         mailId = route.mailId,
                         detail = mailbox.detail(route.mailId),
-                        webHost = webHost,
-                        webRevision = mailbox.webRevision,
-                        onOriginalLayout = { mailbox.requestOriginal(route.mailId) },
-                        onImages = { mailbox.requestImages(route.mailId) },
+                        onOriginalLayout = { onUnavailable(UnavailableKind.OriginalLayout) },
                         onEdit = { onUnavailable(UnavailableKind.Edit) },
                         onDelete = {
                             mailbox.perform(MailboxIntent.DeleteMail(route.mailId))

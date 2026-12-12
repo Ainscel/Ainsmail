@@ -1,14 +1,10 @@
 package com.ainscel.ainsmail.ui.nav
 
 import android.app.Activity
-import android.content.ComponentCallbacks2
-import android.content.res.Configuration
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -16,14 +12,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -36,12 +29,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.data.SampleAccounts
+import com.ainscel.ainsmail.data.mail.FirstSyncOutcome
+import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailFirstSync
 import com.ainscel.ainsmail.data.mail.MailLiveSync
-import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailLocalStore
 import com.ainscel.ainsmail.data.mail.MailSyncGate
 import com.ainscel.ainsmail.data.mail.scheduleInboxSync
+import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.data.sampleCatalog
 import com.ainscel.ainsmail.data.sampleMails
 import com.ainscel.ainsmail.model.MailboxScope
@@ -50,24 +45,16 @@ import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.SecretStore
 import com.ainscel.ainsmail.ui.account.AccountLoginLayer
 import com.ainscel.ainsmail.ui.account.AccountLoginViewModel
-import com.ainscel.ainsmail.data.mail.FirstSyncOutcome
-import com.ainscel.ainsmail.data.prefs.DisplayPreferences
+import com.ainscel.ainsmail.ui.mailbox.BodyWash
 import com.ainscel.ainsmail.ui.mailbox.InitialSyncResult
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
 import com.ainscel.ainsmail.ui.mailbox.MailboxSyncHint
-import com.ainscel.ainsmail.ui.detail.MailWebHost
-import com.ainscel.ainsmail.ui.detail.ReadingGate
-import com.ainscel.ainsmail.ui.mailbox.BodyWash
 import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
 import com.ainscel.ainsmail.ui.shell.AccountOverlay
 import com.ainscel.ainsmail.ui.shell.OverlayController
 import com.ainscel.ainsmail.ui.shell.isWideWindow
 import com.ainscel.ainsmail.ui.shell.rememberSplitFraction
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable
 fun MailApp(modifier: Modifier = Modifier) {
@@ -88,8 +75,6 @@ fun MailApp(modifier: Modifier = Modifier) {
             stop = pipeline::stop,
             prioritize = pipeline::prioritizeAndAwait,
             readMarkdown = mailStore::readMarkdown,
-            readHtml = mailStore::readHtml,
-            reloadImages = pipeline::reloadImages,
             invalidateBody = mailStore::invalidateBody,
         )
     }
@@ -128,31 +113,18 @@ fun MailApp(modifier: Modifier = Modifier) {
     val splitFraction = rememberSplitFraction()
     var scrolling by remember { mutableStateOf(false) }
     var resizing by remember { mutableStateOf(false) }
-    var pressed by remember { mutableStateOf(false) }
-    var releaseTick by remember { mutableIntStateOf(0) }
-    val webHost = remember { MailWebHost.shared() }
-    // 当前页面切换是零时长，转场不占这道门闩。以后若恢复过渡，把这段置为忙碌即可。
-    val transitioning = false
-    val interactionBusy = scrolling || resizing || overlay.animating || pressed || transitioning
     val processLifecycle = remember { ProcessLifecycleOwner.get().lifecycle }
 
     DisposableEffect(processLifecycle, mailbox) {
-        var releaseJob: Job? = null
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    releaseJob?.cancel()
                     MailSyncGate.foreground = true
                     mailbox.setForeground(true)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     MailSyncGate.foreground = false
                     mailbox.setForeground(false)
-                    releaseJob?.cancel()
-                    releaseJob = scope.launch {
-                        delay(MailWebHost.BACKGROUND_RELEASE_MS)
-                        releaseTick++
-                    }
                 }
                 else -> Unit
             }
@@ -163,72 +135,9 @@ fun MailApp(modifier: Modifier = Modifier) {
             mailbox.setForeground(true)
         }
         onDispose {
-            releaseJob?.cancel()
             processLifecycle.removeObserver(observer)
             MailSyncGate.foreground = false
             mailbox.setForeground(false)
-        }
-    }
-    DisposableEffect(appContext) {
-        val callbacks = object : ComponentCallbacks2 {
-            override fun onConfigurationChanged(newConfig: Configuration) = Unit
-            override fun onLowMemory() {
-                releaseTick++
-            }
-            @Suppress("DEPRECATION")
-            override fun onTrimMemory(level: Int) {
-                if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                    level == ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
-                    level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-                ) {
-                    releaseTick++
-                }
-            }
-        }
-        appContext.registerComponentCallbacks(callbacks)
-        onDispose { appContext.unregisterComponentCallbacks(callbacks) }
-    }
-    LaunchedEffect(releaseTick) {
-        if (releaseTick == 0) return@LaunchedEffect
-        webHost.unlist()
-        mailbox.onWebReleased()
-        withFrameNanos { }
-        webHost.destroyAll()
-    }
-    LaunchedEffect(interactionBusy, mailbox.webRevision) {
-        if (interactionBusy) return@LaunchedEffect
-        // 刚打开的这一封马上载。创建 WebView，以及原版式和图片的预载，仍等半秒。
-        if (!mailbox.webLoadIsImmediate()) {
-            delay(MailWebHost.IDLE_MS)
-            if (interactionBusy) return@LaunchedEffect
-        }
-        when (val action = mailbox.nextIdleAction()) {
-            null -> Unit
-            is ReadingGate.Action.Create -> {
-                if (webHost.create(context, action.slot)) mailbox.onSlotCreated(action.slot)
-            }
-            is ReadingGate.Action.Load -> {
-                val html = mailbox.cachedHtml(action.mailId) ?: withContext(Dispatchers.IO) {
-                    mailStore.readHtml(action.mailId)
-                }
-                if (html == null) {
-                    if (mailbox.isBodyFailed() || mailbox.isBodyReady()) {
-                        if (mailbox.beginWebLoad(action.slot, action.ticket)) {
-                            mailbox.onWebLoadFinished(action.slot, action.mailId, false)
-                        }
-                    }
-                    return@LaunchedEffect
-                }
-                if (!mailbox.beginWebLoad(action.slot, action.ticket)) {
-                    mailbox.retryWebIdle()
-                    return@LaunchedEffect
-                }
-                mailbox.rememberHtml(action.mailId, html)
-                webHost.load(action.slot, html.html, html.allowsImages) { ok ->
-                    mailbox.onWebLoadFinished(action.slot, action.mailId, ok)
-                }
-            }
         }
     }
     LaunchedEffect(mailbox) {
@@ -249,11 +158,6 @@ fun MailApp(modifier: Modifier = Modifier) {
         hint = unavailable,
         hostState = snackbarHostState,
         onConsumed = { unavailable = null },
-    )
-    ReaderHintEffect(
-        hint = mailbox.readerHint,
-        hostState = snackbarHostState,
-        onConsumed = mailbox::consumeReaderHint,
     )
     LaunchedEffect(login.saved.tick) {
         val saved = login.saved
@@ -276,11 +180,7 @@ fun MailApp(modifier: Modifier = Modifier) {
             val strategy = rememberTwoPaneStrategy(wide, splitFraction) { resizing = it }
             val panelWidth = minOf(300.dp, maxWidth * 0.88f)
             val panelWidthPx = with(LocalDensity.current) { panelWidth.toPx() }
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .watchPress { pressed = it },
-            ) {
+            Box(Modifier.fillMaxSize()) {
                 MailNavHost(
                     mailbox = mailbox,
                     book = book,
@@ -301,7 +201,6 @@ fun MailApp(modifier: Modifier = Modifier) {
                     },
                     onExit = { (context as? Activity)?.finish() },
                     onScrollActive = { scrolling = it },
-                    webHost = webHost,
                 )
                 AccountOverlay(
                     progress = overlay::progress,
@@ -351,20 +250,6 @@ fun MailApp(modifier: Modifier = Modifier) {
         login = login,
         snackbarHostState = snackbarHostState,
     )
-}
-
-/** 只观察按下，不吃掉事件。列表滑动和按钮点击照常发生。 */
-@Composable
-private fun Modifier.watchPress(onPressed: (Boolean) -> Unit): Modifier {
-    val current = rememberUpdatedState(onPressed)
-    return pointerInput(Unit) {
-        awaitPointerEventScope {
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                current.value(event.changes.any { it.pressed })
-            }
-        }
-    }
 }
 
 private suspend fun initialSync(

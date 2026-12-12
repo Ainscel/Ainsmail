@@ -513,3 +513,44 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 阅读器不再按整屏宽度排。表格和图片限制在栏内，外面包一层会裁切的 FrameLayout。WebView 跟着当前栏宽走。圆形按钮留在 WebView 外面。
 - 每个导航页在页面边界铺上底色。预测返回的动画这次不改。
 - `:app:testDebugUnitTest` 全部通过。
+
+## 2026-11-20 18:00
+
+需求文档第 9 节改为两个 WebView。
+
+- 去掉「全局只有一个」的写法。进程里固定两份，打开邮件时轮流显示，避免换信闪一下或正文空掉。
+- 空闲创建与载入、换信先出文字再换网页、原版式按钮、分界线跟着栏宽走，以及验收和模块表里的相关句子，一并改成与现行设计一致。
+
+## 2026-11-20 18:15
+
+需求文档第 9 节按「不预测、一显一空」重写。
+
+- 空闲时创建两个 WebView；未建好先用 Markdown。两个都建好之后，再打开的新邮件直接走 WebView，不再退回 Markdown。
+- 一份显示时另一份空白待命。换信用待命槽加载，旧槽退到背后后错开清理。不预测下一封。
+- 验收和流畅度条目改为与上述一致。
+
+## 2026-11-20 18:25
+
+需求文档补充：两槽建好后载当前信，再淡出 Markdown。
+
+- 两个 WebView 都创建成功后，开始加载当前正打开的那一封 HTML，另一份空白待命。
+- HTML 渲染好后，上层 Markdown 淡出消失完成交接；只淡 Markdown，不对 WebView 做整页透明或缩放。
+- 验收与模块表同步。
+
+## 2026-11-20 18:40
+
+两个 WebView 建好后，自动载入当前邮件并淡出 Markdown。
+
+- 空闲约 300ms 建第一份，再隔约 100ms 建第二份。两个都在之后，把当前打开的这一封载进其中一个槽，另一份保持空白。
+- HTML 渲染好后只淡出上层 Markdown，WebView 不套透明或缩放。此后换信走空白待命槽，旧槽在下一次空闲再清，加载和清理不挤在同一次。
+- 两个槽还没建好时仍用 Markdown。释放后回到 Markdown，重建完成再走同一条交接。
+- `:app:testDebugUnitTest` 全部通过。
+
+
+## 2026-12-13 05:10
+
+撤回 Task 3.2 双 WebView 实现，更新需求与任务方案，准备以单复用 WebView 重做。
+
+- 删除 `MailWebHost.kt`、`ReadingGate.kt`、`ReadingGateTest.kt`，清理 `MailDetailPane`、`MailboxViewModel`、`MailApp`、`MailNavHost`、`MailboxUiState`、`MailboxNoticeEffect` 中双槽与空闲轮询耦合代码。
+- 完整保留混在 3.2 期间提交的非 3.2 成果：`PageSurface` 页面底色防透字、设置存储栏目清除本地邮件缓存、`BodyClean` 保留行内排版、Markdown 可点链接（`ReadingMarkdown` / `ReadingPieces` / `ExternalLink`）以及数据层 `readHtml` / `reloadImages`。
+- 更新 `docs/prd/需求文档.md` 第 8.1、9、11.2、13、14 节及 `docs/tasks/DevelopTask.md`：改为单复用 WebView（`MutableContextWrapper` 绑定 Activity）+ `postVisualStateCallback` 首帧确认 + 宽表格自适应缩放 + 独立阅读器状态协调；并在 3.1 补记 `ImapTextFetch.readLimited` 循环读防截断与 `<style>` 安全清洗保留两项待修。

@@ -90,6 +90,7 @@
     <string name="detail_body_waiting">正在整理这封邮件</string>
     <string name="detail_body_failed">这封邮件暂时没有整理好</string>
     <string name="detail_original">按原版式查看</string>
+    <string name="detail_original_pending">原版式查看还没接上</string>
     <string name="detail_original_failed">这次没有换成原版式</string>
     <string name="detail_images">显示这一封的图片</string>
     <string name="detail_images_failed">这封邮件的图片没有加载</string>
