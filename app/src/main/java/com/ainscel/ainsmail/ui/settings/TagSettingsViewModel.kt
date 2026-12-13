@@ -1,5 +1,6 @@
 package com.ainscel.ainsmail.ui.settings
 
+import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,8 +15,6 @@ import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.ui.ShownTick
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 
@@ -28,17 +27,21 @@ class TagSettingsPort(
 )
 
 @Immutable
+sealed interface TagAddError {
+    data object Blank : TagAddError
+    data class Duplicate(
+        val existingName: String,
+        val existingType: MailType,
+        val existingPool: TagPool,
+    ) : TagAddError
+    data object Failed : TagAddError
+}
+
+@Immutable
 sealed interface TagSettingsNotice {
     val tick: Long
 
     data class Added(override val tick: Long, val name: String) : TagSettingsNotice
-    data class Blank(override val tick: Long) : TagSettingsNotice
-    data class Duplicate(
-        override val tick: Long,
-        val existingName: String,
-        val existingType: MailType,
-        val existingPool: TagPool,
-    ) : TagSettingsNotice
     data class Deleted(override val tick: Long, val name: String) : TagSettingsNotice
     data class Failed(override val tick: Long) : TagSettingsNotice
 }
@@ -49,12 +52,14 @@ data class TagSettingsUiState(
     val activeWords: List<TagWord> = emptyList(),
     val pendingWords: List<TagWord> = emptyList(),
     val staleWords: List<TagWord> = emptyList(),
+    val addingPool: TagPool? = null,
+    val saving: Boolean = false,
+    val addError: TagAddError? = null,
     val notice: TagSettingsNotice? = null,
 )
 
 class TagSettingsViewModel(
     private val port: TagSettingsPort,
-    private val io: CoroutineDispatcher,
 ) : ViewModel() {
     var state by mutableStateOf(TagSettingsUiState())
         private set
@@ -64,8 +69,14 @@ class TagSettingsViewModel(
     private val shownNotice = ShownTick()
 
     init {
-        viewModelScope.launch(io) {
-            runCatching { port.ensureSeeded() }.onFailure { if (it is CancellationException) throw it }
+        viewModelScope.launch {
+            try {
+                port.ensureSeeded()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "ensure_seeded ${error.javaClass.simpleName}: ${error.message}")
+            }
         }
         viewModelScope.launch {
             port.observeCatalog().collect { latest ->
@@ -77,65 +88,96 @@ class TagSettingsViewModel(
 
     fun claimNoticeTick(tick: Long): Boolean = shownNotice.claim(tick)
 
+    fun openAddDialog(pool: TagPool) {
+        if (pool == TagPool.Stale) return
+        state = state.copy(addingPool = pool, addError = null)
+    }
+
+    fun dismissAddDialog() {
+        if (state.addingPool == null && state.addError == null) return
+        state = state.copy(addingPool = null, addError = null)
+    }
+
+    fun clearAddError() {
+        if (state.addError != null) state = state.copy(addError = null)
+    }
+
     fun selectType(type: MailType) {
         if (state.selectedType == type) return
-        state = state.copy(selectedType = type)
+        state = state.copy(selectedType = type, addingPool = null, addError = null)
         publish()
     }
 
-    fun addWord(rawName: String, pool: TagPool, onAdded: () -> Unit) {
+    fun addWord(rawName: String) {
+        if (state.saving) return
+        val pool = state.addingPool ?: return
         val type = state.selectedType
+        state = state.copy(saving = true, addError = null)
         viewModelScope.launch {
-            val outcome = try {
-                port.addWord(rawName, type, pool)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                state = state.copy(notice = TagSettingsNotice.Failed(++nextTick))
-                return@launch
-            }
-            when (outcome) {
-                is ManualTagAddOutcome.Added -> {
-                    onAdded()
-                    state = state.copy(notice = TagSettingsNotice.Added(++nextTick, outcome.word.name))
+            try {
+                val outcome = try {
+                    port.addWord(rawName, type, pool)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(TAG, "add_word ${error.javaClass.simpleName}: ${error.message}")
+                    state = state.copy(addError = TagAddError.Failed)
+                    return@launch
                 }
-                ManualTagAddOutcome.Blank -> {
-                    state = state.copy(notice = TagSettingsNotice.Blank(++nextTick))
+                when (outcome) {
+                    is ManualTagAddOutcome.Added -> {
+                        state = state.copy(
+                            addingPool = null,
+                            addError = null,
+                            notice = TagSettingsNotice.Added(++nextTick, outcome.word.name),
+                        )
+                    }
+                    ManualTagAddOutcome.Blank -> {
+                        state = state.copy(addError = TagAddError.Blank)
+                    }
+                    is ManualTagAddOutcome.Duplicate -> {
+                        val word = outcome.existing
+                        state = state.copy(
+                            addError = TagAddError.Duplicate(
+                                existingName = word.name,
+                                existingType = word.type,
+                                existingPool = word.pool,
+                            ),
+                        )
+                    }
+                    ManualTagAddOutcome.StaleDisallowed -> {
+                        state = state.copy(addError = TagAddError.Failed)
+                    }
                 }
-                is ManualTagAddOutcome.Duplicate -> {
-                    val word = outcome.existing
-                    state = state.copy(
-                        notice = TagSettingsNotice.Duplicate(
-                            tick = ++nextTick,
-                            existingName = word.name,
-                            existingType = word.type,
-                            existingPool = word.pool,
-                        ),
-                    )
-                }
-                ManualTagAddOutcome.StaleDisallowed -> {
-                    state = state.copy(notice = TagSettingsNotice.Failed(++nextTick))
-                }
+            } finally {
+                state = state.copy(saving = false)
             }
         }
     }
 
-    fun deleteWord(word: TagWord) {
+    fun deleteWord(wordName: String) {
+        if (state.saving) return
+        state = state.copy(saving = true)
         viewModelScope.launch {
-            val ok = try {
-                port.deleteWord(word.name)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                false
+            try {
+                val ok = try {
+                    port.deleteWord(wordName)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(TAG, "delete_word ${error.javaClass.simpleName}: ${error.message}")
+                    false
+                }
+                state = state.copy(
+                    notice = if (ok) {
+                        TagSettingsNotice.Deleted(++nextTick, wordName)
+                    } else {
+                        TagSettingsNotice.Failed(++nextTick)
+                    },
+                )
+            } finally {
+                state = state.copy(saving = false)
             }
-            state = state.copy(
-                notice = if (ok) {
-                    TagSettingsNotice.Deleted(++nextTick, word.name)
-                } else {
-                    TagSettingsNotice.Failed(++nextTick)
-                },
-            )
         }
     }
 
@@ -160,11 +202,13 @@ class TagSettingsViewModel(
     }
 
     companion object {
+        private const val TAG = "AinsmailTags"
+
         fun factory(port: TagSettingsPort): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return TagSettingsViewModel(port, Dispatchers.IO) as T
+                    return TagSettingsViewModel(port) as T
                 }
             }
         }

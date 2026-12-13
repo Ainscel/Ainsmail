@@ -105,7 +105,10 @@ fun SettingsSectionPane(
             TagSettings(
                 state = model.state,
                 onSelectType = model::selectType,
-                onAddWord = model::addWord,
+                onOpenAddDialog = model::openAddDialog,
+                onDismissAddDialog = model::dismissAddDialog,
+                onConfirmAddWord = model::addWord,
+                onClearAddError = model::clearAddError,
                 onDeleteWord = model::deleteWord,
                 claimNotice = model::claimNoticeTick,
                 title = title,

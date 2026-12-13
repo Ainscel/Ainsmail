@@ -735,3 +735,30 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 ## 2026-12-13 19:10
 
 在 `docs/tasks/DevelopTask.md` 的 Task 5 之前追加特殊任务「专项：结构性链路检查（Task 5 之前）」，作为进入手势与视觉动效前的全链路结构体检占位（具体链路设计待 Task 4.2 完成后再定）。未改业务代码。
+
+## 2026-12-13 19:15
+
+对 Task 4.1（标签池引擎、Room v5 持久化、本地状态收口、多选打标与设置「标签」栏目）完成全面代码审查，输出审查报告等待确认修复范围。未改业务代码。
+
+- 发现 6 项必须修复问题：删标后 `ReplaceCatalog` 与 `ReplaceMails` 竞态导致筛选锁死空列表；多选持久化并发乱序写库及 `pendingLocal` 异常/拒绝后永久卡死；`observeCatalog` 绕过 `SnapshotHold` 在滚动期触发全表重算；全选已含该标签邮件重复打标导致内存词池与库分裂；列表打标与设置新增弹窗的错误提示被 `AlertDialog`/键盘遮挡且缺少防重入；筛选标签匹配区分大小写。
+- 发现 5 项架构/可维护性问题与 4 项性能/细节优化点（含 `TagCatalog.find` 在列表投影中的 $O(M \times T \times W)$ 扫描与 `rowid ASC` + `REPLACE` 导致芯片跳位）。
+
+## 2026-12-13 19:27
+
+完成 Task 4.1 代码审查全量修复（6 项 Blocker、5 项架构重构与 4 项性能/细节优化）。
+
+- **领域模型与纯函数收口**：`TagCatalog` 增加 `sanitizeTagName`（统一清洗控制字符与 `\u001f` 分隔符）及 `by lazy` 规范键索引（`find`/`poolOf` 降至 $O(1)$），删掉废方法 `withPending`；`TagPoolRules` 新增 `planBatchTagAddition`（含 `AlreadyTagged` 分支）收口 `MailboxReducer` 与 `MailLocalStore` 重复打标校验，删掉未接入生产的 `removeManualTag`。
+- **持久化与查询优化**：`MailHeaderEntity` 统一复用 `sanitizeTagName`；`MailDao` 新增两列轻量投影 `MailTagRef` 替代删标 `SELECT *`，`tag_words` 改为 `ORDER BY lastUsedAt DESC, normalizedName ASC` 消除 `REPLACE` 改 `rowid` 导致的跳位，`deleteTagWord` 返回受影响行数；`MailLocalStore.applyManualTag` 复用 `planBatchTagAddition` 并返回 `Boolean`，`sweepTagCatalog` 增加 5 分钟短时节流。
+- **状态一致、串行写库与滚动零打扰**：`MailboxReducer` 修复删标竞态锁死筛选（`ReplaceCatalog` 直接按词表裁剪 `selectedTags`）、重复打标不再改词池，以及 `ToggleTagFilter` / `matchesFilters` 忽略大小写匹配；`LocalMailOverlay` 移除冗余 `hasTypeOverride` 并新增精准字段回滚 `withoutMatching`；`MailboxViewModel` 抽离 `MailboxStorePort` / `MailboxSyncPort` 收拢构造参数，引入 `Channel` 单消费者串行写库及失败回滚，并将 `observeCatalog()` 纳入 `SnapshotHold` 门控。
+- **界面解耦与弹窗内联提示**：将 `MailLabels.kt` 迁至顶层 `ui` 包消除 `ui.settings`/`ui.shell` 对 `ui.mailbox` 的跨包依赖；`MailListDialogs` 抽离共享 `TagPoolGroupSection` 与独立 `ExistingTagsPicker` 并改为内联错误提示（清理 `Notice.Tag*` 死分支）；`TagSettingsViewModel` / `TagSettings` 增加内联错误、防重入 `saving`、异常 `Log.w`、弹窗草稿下沉与可保存删除词名。
+- 补全 `TagPoolRulesTest`、`LocalMailOverlayTest`、`MailboxReducerTest` 回归用例；`:app:testDebugUnitTest`（143 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。
+
+## 2026-12-13 19:45
+
+完成 Task 4.1 二次复审与 5 项补充修复。
+
+- **解除串行写库网络阻塞**：`MailboxViewModel.persistLocal` 将 `sync.pushSeen` 从本地串行 `writeQueue` 拆出独立异步派发，避免慢网络/超时 IMAP 建连阻塞后续本地分类、打标、删除与归档写盘。
+- **消除样例切真账号状态泄漏**：`MailboxReducer` 的 `UseRealAccounts` 同步清空样例 `catalog`、`selectedTags`、`readFilter` 与 `typeFilter`。
+- **弹窗状态单一事实源**：将 `addingPool` 收口进 `TagSettingsUiState`，移除 `TagSettings` 跨挂起 `onAdded` 回调，修复保存中旋转/折叠导致弹窗无法关闭的问题。
+- **语义与性能微调**：`MailLocalStore.deleteManualTagWord` 恢复幂等删除语义；`TagPoolRules.planBatchTagAddition` 提前 `AlreadyTagged` 判断并去掉重复查表；`MailboxViewModel.setSnapshotPaused(false)` 合并 `heldCatalog` 与 `heldSnapshot` 单次 `publish()`；`MailboxReducer` / `MailboxProjection` / `MailListDialogs` 预计算 `selectedTagKeys` 避免循环内重复归一化。
+- 补充回归断言；`:app:testDebugUnitTest`（143 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。

@@ -18,36 +18,51 @@ data class TagWord(
     val avgIntervalMs: Long? = null,
 )
 
-/** 忽略首尾空白与英文字母大小写的唯一键。 */
-fun normalizeTagKey(name: String): String = name.trim().lowercase(Locale.ROOT)
+/** 清洗控制字符（含数据库分隔符）与首尾空白，保证词池与邮件标签列同口径。 */
+fun sanitizeTagName(raw: String): String {
+    var hasControl = false
+    for (i in 0 until raw.length) {
+        if (raw[i].isISOControl()) {
+            hasControl = true
+            break
+        }
+    }
+    if (!hasControl) return raw.trim()
+    val builder = StringBuilder(raw.length)
+    for (i in 0 until raw.length) {
+        val ch = raw[i]
+        builder.append(if (ch.isISOControl()) ' ' else ch)
+    }
+    return builder.toString().trim()
+}
+
+/** 忽略首尾空白、控制字符与英文字母大小写的唯一键。 */
+fun normalizeTagKey(name: String): String = sanitizeTagName(name).lowercase(Locale.ROOT)
 
 data class TagCatalog(
     val words: List<TagWord>,
 ) {
+    private val byKey: Map<String, TagWord> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (words.isEmpty()) {
+            emptyMap()
+        } else {
+            val map = HashMap<String, TagWord>(words.size * 2)
+            for (word in words) {
+                val key = normalizeTagKey(word.name)
+                if (key.isNotEmpty()) map.putIfAbsent(key, word)
+            }
+            map
+        }
+    }
+
     fun find(name: String): TagWord? {
         val key = normalizeTagKey(name)
         if (key.isEmpty()) return null
-        return words.find { normalizeTagKey(it.name) == key }
+        return byKey[key]
     }
 
-    /** 命中池中已有词时返回池中原写法（保留大小写），否则返回去空白后的输入词。 */
-    fun canonicalName(name: String): String = find(name)?.name ?: name.trim()
+    /** 命中池中已有词时返回池中原写法（保留大小写），否则返回清洗后的输入词。 */
+    fun canonicalName(name: String): String = find(name)?.name ?: sanitizeTagName(name)
 
     fun poolOf(name: String): TagPool? = find(name)?.pool
-
-    /** 词已经在目录里时不动。新词进指定类型的待定池。 */
-    fun withPending(name: String, type: MailType, nowMillis: Long = 0L): TagCatalog {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty() || find(trimmed) != null) return this
-        return copy(
-            words = words + TagWord(
-                name = trimmed,
-                type = type,
-                pool = TagPool.Pending,
-                lastUsedAt = nowMillis,
-                pendingCount = 1,
-                avgIntervalMs = null,
-            ),
-        )
-    }
 }

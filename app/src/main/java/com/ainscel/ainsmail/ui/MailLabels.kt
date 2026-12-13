@@ -1,4 +1,4 @@
-package com.ainscel.ainsmail.ui.mailbox
+package com.ainscel.ainsmail.ui
 
 import androidx.annotation.StringRes
 import com.ainscel.ainsmail.R

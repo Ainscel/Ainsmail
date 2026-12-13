@@ -86,7 +86,7 @@ class LocalMailOverlayTest {
     @Test
     fun pendingTypeAndTagOverridesHoldUntilDatabaseCatchesUp() {
         val pending = linkedMapOf(
-            "a" to LocalFlags(type = MailType.Notice, hasTypeOverride = true, tagNames = listOf("账单")),
+            "a" to LocalFlags(type = MailType.Notice, tagNames = listOf("账单")),
         )
         val waiting = mergeSnapshot(
             pending,
@@ -105,6 +105,18 @@ class LocalMailOverlayTest {
         assertEquals(MailType.Notice, caughtUp.single().type)
         assertEquals(listOf("账单"), caughtUp.single().tagNames)
         assertTrue(pending.isEmpty())
+    }
+
+    @Test
+    fun failedRollbackClearsOnlyMatchingPendingFields() {
+        val current = LocalFlags(type = MailType.Notice, tagNames = listOf("AI"))
+        val afterStaleFailure = current.withoutMatching(LocalFlags(type = MailType.Important))
+        assertEquals(MailType.Notice, afterStaleFailure.type)
+        assertEquals(listOf("AI"), afterStaleFailure.tagNames)
+
+        val afterExactFailure = current.withoutMatching(LocalFlags(type = MailType.Notice))
+        assertNull(afterExactFailure.type)
+        assertEquals(listOf("AI"), afterExactFailure.tagNames)
     }
 
     @Test

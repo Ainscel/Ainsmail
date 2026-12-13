@@ -34,8 +34,8 @@ import com.ainscel.ainsmail.ui.mailbox.MailboxList
 import com.ainscel.ainsmail.ui.mailbox.MailboxPlace
 import com.ainscel.ainsmail.ui.mailbox.label
 import com.ainscel.ainsmail.ui.mailbox.listKey
-import com.ainscel.ainsmail.ui.mailbox.title
 import com.ainscel.ainsmail.ui.shell.MailChromeInset
+import com.ainscel.ainsmail.ui.title
 
 /**
  * 列表入口共用这一份回调。行组件按邮件 id 调用它，不再各自收一个新 lambda。
@@ -67,7 +67,17 @@ fun MailListPane(
     var typeDialog by rememberSaveable { mutableStateOf(false) }
     var tagDialog by rememberSaveable { mutableStateOf(false) }
     var draftTag by rememberSaveable { mutableStateOf("") }
+    var tagError by rememberSaveable { mutableStateOf<AddTagResult?>(null) }
     var capsuleExpanded by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(list.multiSelect) {
+        if (!list.multiSelect) {
+            typeDialog = false
+            tagDialog = false
+            draftTag = ""
+            tagError = null
+        }
+    }
 
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
@@ -77,7 +87,10 @@ fun MailListPane(
                     enabled = list.selectedCount > 0,
                     onDelete = { actions.onIntent(MailboxIntent.DeleteSelected) },
                     onChangeType = { typeDialog = true },
-                    onAddTag = { tagDialog = true },
+                    onAddTag = {
+                        tagError = null
+                        tagDialog = true
+                    },
                     onArchive = { actions.onIntent(MailboxIntent.ArchiveSelected) },
                     onCancel = { actions.onIntent(MailboxIntent.ExitMultiSelect) },
                 )
@@ -136,24 +149,39 @@ fun MailListPane(
         showType = typeDialog,
         showTag = tagDialog,
         draftTag = draftTag,
+        tagError = tagError,
         tagGroups = list.tagGroups,
-        onDraftTag = { draftTag = it },
+        onDraftTag = {
+            draftTag = it
+            if (tagError != null) tagError = null
+        },
         onDismissType = { typeDialog = false },
-        onDismissTag = { tagDialog = false },
+        onDismissTag = {
+            tagDialog = false
+            tagError = null
+        },
         onPickType = {
             actions.onIntent(MailboxIntent.SetType(it))
             typeDialog = false
         },
         onPickExistingTag = { picked ->
-            if (actions.onIntent(MailboxIntent.AddTag(picked)) == AddTagResult.Added) {
+            val result = actions.onIntent(MailboxIntent.AddTag(picked))
+            if (result == AddTagResult.Added) {
                 draftTag = ""
+                tagError = null
                 tagDialog = false
+            } else {
+                tagError = result
             }
         },
         onConfirmTag = {
-            if (actions.onIntent(MailboxIntent.AddTag(draftTag)) == AddTagResult.Added) {
+            val result = actions.onIntent(MailboxIntent.AddTag(draftTag))
+            if (result == AddTagResult.Added) {
                 draftTag = ""
+                tagError = null
                 tagDialog = false
+            } else {
+                tagError = result
             }
         },
     )

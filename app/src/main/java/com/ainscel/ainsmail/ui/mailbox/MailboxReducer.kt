@@ -1,16 +1,18 @@
 package com.ainscel.ainsmail.ui.mailbox
 
 import com.ainscel.ainsmail.model.Account
-import com.ainscel.ainsmail.model.MAIL_TAG_LIMIT
+import com.ainscel.ainsmail.model.BatchTagPlan
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.ReadFilter
 import com.ainscel.ainsmail.model.Section
+import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagTargetInput
 import com.ainscel.ainsmail.model.inScope
 import com.ainscel.ainsmail.model.inSection
 import com.ainscel.ainsmail.model.normalizeTagKey
-import com.ainscel.ainsmail.model.recordTagUsage
+import com.ainscel.ainsmail.model.planBatchTagAddition
 
 /** 意图的唯一入口。调用方负责在返回之后发布一次投影。 */
 fun reduce(
@@ -38,12 +40,18 @@ fun reduce(
             session.copy(readFilter = intent.filter).keepVisibleSelection(),
         )
         is MailboxIntent.ToggleTagFilter -> {
-            val next = if (intent.name in session.selectedTags) {
-                session.selectedTags - intent.name
+            val key = normalizeTagKey(intent.name)
+            if (key.isEmpty()) {
+                ReduceOutcome(session)
             } else {
-                session.selectedTags + intent.name
+                val existing = session.selectedTags.find { normalizeTagKey(it) == key }
+                val next = if (existing != null) {
+                    session.selectedTags - existing
+                } else {
+                    session.selectedTags + session.catalog.canonicalName(intent.name)
+                }
+                ReduceOutcome(session.copy(selectedTags = next).keepVisibleSelection())
             }
-            ReduceOutcome(session.copy(selectedTags = next).keepVisibleSelection())
         }
         is MailboxIntent.SetTypeFilter -> ReduceOutcome(
             session.copy(typeFilter = intent.type).keepVisibleSelection(),
@@ -65,7 +73,7 @@ fun reduce(
         is MailboxIntent.DeleteMail -> ReduceOutcome(session.delete(setOf(intent.id), noticeId))
         MailboxIntent.ArchiveSelected -> ReduceOutcome(session.archive(session.selectedIds, noticeId))
         is MailboxIntent.SetType -> ReduceOutcome(session.setType(intent.type))
-        is MailboxIntent.AddTag -> addTag(session, intent.name, noticeId, nowMillis)
+        is MailboxIntent.AddTag -> addTag(session, intent.name, nowMillis)
         is MailboxIntent.ConsumeNotice -> {
             if (session.notice?.id == intent.id) {
                 ReduceOutcome(session.copy(notice = null))
@@ -78,7 +86,11 @@ fun reduce(
             session.copy(
                 accounts = intent.accounts,
                 mails = emptyList(),
+                catalog = TagCatalog(emptyList()),
                 scope = retainedScope(session.scope, intent.accounts),
+                readFilter = ReadFilter.Any,
+                selectedTags = emptySet(),
+                typeFilter = null,
                 undo = null,
                 notice = null,
                 reauthAccountIds = emptySet(),
@@ -132,10 +144,8 @@ fun reduce(
                 val keptTags = if (session.selectedTags.isEmpty()) {
                     session.selectedTags
                 } else {
-                    session.selectedTags.filterTo(LinkedHashSet()) { tag ->
-                        val key = normalizeTagKey(tag)
-                        intent.catalog.find(tag) != null ||
-                            session.mails.any { mail -> mail.tagNames.any { normalizeTagKey(it) == key } }
+                    session.selectedTags.mapNotNullTo(LinkedHashSet()) { tag ->
+                        intent.catalog.find(tag)?.name
                     }
                 }
                 ReduceOutcome(
@@ -176,22 +186,36 @@ private fun retainedScope(scope: MailboxScope, accounts: List<Account>): Mailbox
 fun MailboxSession.mailsInSection(): List<Mail> =
     mails.filter { it.inScope(scope) && it.inSection(section) }
 
+internal fun MailboxSession.selectedTagKeys(): Set<String> {
+    if (selectedTags.isEmpty()) return emptySet()
+    val keys = HashSet<String>(selectedTags.size * 2)
+    for (tag in selectedTags) {
+        val key = normalizeTagKey(tag)
+        if (key.isNotEmpty()) keys.add(key)
+    }
+    return keys
+}
+
 fun MailboxSession.visibleMails(): List<Mail> {
+    val tagKeys = selectedTagKeys()
     val visible = ArrayList<Mail>()
     for (mail in mails) {
-        if (mail.inScope(scope) && mail.inSection(section) && matchesFilters(mail)) visible.add(mail)
+        if (mail.inScope(scope) && mail.inSection(section) && matchesFilters(mail, tagKeys)) visible.add(mail)
     }
     return visible
 }
 
-internal fun MailboxSession.matchesFilters(mail: Mail): Boolean {
+internal fun MailboxSession.matchesFilters(
+    mail: Mail,
+    selectedTagKeys: Set<String> = selectedTagKeys(),
+): Boolean {
     val readOk = when (readFilter) {
         ReadFilter.Any -> true
         ReadFilter.Read -> !mail.unread
         ReadFilter.Unread -> mail.unread
     }
     val typeOk = section != Section.Inbox || typeFilter == null || mail.type == typeFilter
-    val tagOk = selectedTags.isEmpty() || mail.tagNames.any { it in selectedTags }
+    val tagOk = selectedTagKeys.isEmpty() || mail.tagNames.any { normalizeTagKey(it) in selectedTagKeys }
     return readOk && typeOk && tagOk
 }
 
@@ -270,51 +294,31 @@ private fun MailboxSession.restoreUndo(): MailboxSession {
 private fun addTag(
     session: MailboxSession,
     name: String,
-    noticeId: Long,
     nowMillis: Long,
 ): ReduceOutcome {
-    val trimmed = name.trim()
-    if (trimmed.isEmpty()) return ReduceOutcome(session, AddTagResult.Blank)
-    val targets = session.selectedIds.mapNotNull { id -> session.mails.find { it.id == id } }
-    if (targets.isEmpty()) return ReduceOutcome(session.clearSelection(), AddTagResult.Added)
-    if (targets.any { it.type == null }) {
-        return ReduceOutcome(
-            session.copy(notice = Notice.TagNeedsType(noticeId)),
-            AddTagResult.NeedsType,
-        )
-    }
-    val existing = session.catalog.find(trimmed)
-    val canonical = existing?.name ?: trimmed
-    val key = normalizeTagKey(canonical)
-    val overLimit = targets.any { mail ->
-        mail.tagNames.size >= MAIL_TAG_LIMIT && mail.tagNames.none { normalizeTagKey(it) == key }
-    }
-    if (overLimit) {
-        return ReduceOutcome(
-            session.copy(notice = Notice.TagLimit(noticeId)),
-            AddTagResult.AtLimit,
-        )
-    }
-    val poolType = existing?.type ?: targets.mapNotNull { it.type }.toSet().singleOrNull() ?: return ReduceOutcome(
-        session.copy(notice = Notice.TagMixedTypes(noticeId)),
-        AddTagResult.MixedTypes,
-    )
-    val usage = recordTagUsage(
-        catalog = session.catalog,
-        rawName = canonical,
-        mailType = poolType,
-        eventTimeMillis = nowMillis,
-        nowMillis = nowMillis,
-    )
-    val updated = session.mails.map { mail ->
-        if (mail.id !in session.selectedIds || mail.tagNames.any { normalizeTagKey(it) == key }) {
-            mail
+    val targets = session.mails.mapNotNull { mail ->
+        if (mail.id !in session.selectedIds) {
+            null
         } else {
-            mail.copy(tagNames = mail.tagNames + canonical)
+            TagTargetInput(id = mail.id, type = mail.type, tagNames = mail.tagNames)
         }
     }
-    return ReduceOutcome(
-        session.copy(mails = updated, catalog = usage.catalog).clearSelection(),
-        AddTagResult.Added,
-    )
+    return when (val plan = planBatchTagAddition(session.catalog, targets, name, nowMillis)) {
+        BatchTagPlan.Blank -> ReduceOutcome(session, AddTagResult.Blank)
+        BatchTagPlan.EmptyTargets -> ReduceOutcome(session.clearSelection(), AddTagResult.Added)
+        BatchTagPlan.NeedsType -> ReduceOutcome(session, AddTagResult.NeedsType)
+        BatchTagPlan.AtLimit -> ReduceOutcome(session, AddTagResult.AtLimit)
+        BatchTagPlan.MixedTypes -> ReduceOutcome(session, AddTagResult.MixedTypes)
+        BatchTagPlan.AlreadyTagged -> ReduceOutcome(session.clearSelection(), AddTagResult.Added)
+        is BatchTagPlan.Ready -> {
+            val updated = session.mails.map { mail ->
+                val nextTags = plan.updatedTagsById[mail.id] ?: return@map mail
+                mail.copy(tagNames = nextTags)
+            }
+            ReduceOutcome(
+                session.copy(mails = updated, catalog = plan.catalog).clearSelection(),
+                AddTagResult.Added,
+            )
+        }
+    }
 }

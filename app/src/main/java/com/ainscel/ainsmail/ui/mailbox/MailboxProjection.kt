@@ -110,10 +110,11 @@ private fun scanRows(
     val showAccount = session.scope is MailboxScope.All
     val sectionMailIds = HashSet<String>()
     val visible = ArrayList<Mail>()
+    val tagKeys = session.selectedTagKeys()
     for (mail in session.mails) {
         if (!mail.inScope(session.scope) || !mail.inSection(session.section)) continue
         sectionMailIds.add(mail.id)
-        if (session.matchesFilters(mail)) visible.add(mail)
+        if (session.matchesFilters(mail, tagKeys)) visible.add(mail)
     }
     if (visible.size > 1) visible.sortByDescending { it.timeMillis }
     val accountsById = HashMap<String, Account>(session.accounts.size)

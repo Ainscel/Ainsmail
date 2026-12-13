@@ -216,12 +216,73 @@ class TagPoolRulesTest {
         assertEquals(TagPool.Pending, word.pool)
         assertEquals(1, word.pendingCount)
         assertEquals(day(2), word.lastUsedAt)
+    }
 
-        // 陈旧词也允许手动删除。
-        val staleCatalog = sweepTagCatalog(afterAdd, day(200))
+    @Test
+    fun batchTagPlanValidatesSanitizesAndSkipsAlreadyTagged() {
+        val staleCatalog = TagCatalog(
+            listOf(TagWord("AI", MailType.Important, TagPool.Stale, lastUsedAt = day(0))),
+        )
+        // 所有目标邮件都已有该标签时，不应刷新词池（陈旧词保持陈旧）。
+        val alreadyTagged = planBatchTagAddition(
+            catalog = staleCatalog,
+            targets = listOf(TagTargetInput("m1", MailType.Important, listOf("ai"))),
+            rawName = " AI ",
+            nowMillis = day(10),
+        )
+        assertEquals(BatchTagPlan.AlreadyTagged, alreadyTagged)
         assertEquals(TagPool.Stale, staleCatalog.find("AI")?.pool)
-        val removed = removeManualTag(staleCatalog, "ai")
-        assertEquals("AI", removed.removed?.name)
-        assertNull(removed.catalog.find("AI"))
+
+        // 控制字符（含数据库分隔符 \u001f）统一清洗为空格并 trim。
+        val sanitized = planBatchTagAddition(
+            catalog = staleCatalog,
+            targets = listOf(TagTargetInput("m1", MailType.Notice, emptyList())),
+            rawName = "\u001f项目\u001f进度\n",
+            nowMillis = day(10),
+        )
+        assertTrue(sanitized is BatchTagPlan.Ready)
+        val ready = sanitized as BatchTagPlan.Ready
+        assertEquals("项目 进度", ready.canonicalName)
+        assertEquals(listOf("项目 进度"), ready.updatedTagsById["m1"])
+        assertEquals("项目 进度", ready.updatedWord?.name)
+        assertEquals(TagPool.Pending, ready.catalog.poolOf("项目 进度"))
+
+        // 混合类型新建词拦截，已有词跨类型允许并复活。
+        val mixedNew = planBatchTagAddition(
+            catalog = staleCatalog,
+            targets = listOf(
+                TagTargetInput("m1", MailType.Important, emptyList()),
+                TagTargetInput("m2", MailType.Promo, emptyList()),
+            ),
+            rawName = "新词",
+            nowMillis = day(10),
+        )
+        assertEquals(BatchTagPlan.MixedTypes, mixedNew)
+
+        // 混合类型且均已包含某过期残留标签时，直接判为 AlreadyTagged 而非 MixedTypes。
+        val mixedExpiredAlreadyTagged = planBatchTagAddition(
+            catalog = staleCatalog,
+            targets = listOf(
+                TagTargetInput("m1", MailType.Important, listOf("过期词")),
+                TagTargetInput("m2", MailType.Promo, listOf("过期词")),
+            ),
+            rawName = "过期词",
+            nowMillis = day(10),
+        )
+        assertEquals(BatchTagPlan.AlreadyTagged, mixedExpiredAlreadyTagged)
+
+        val mixedExisting = planBatchTagAddition(
+            catalog = staleCatalog,
+            targets = listOf(
+                TagTargetInput("m1", MailType.Important, emptyList()),
+                TagTargetInput("m2", MailType.Promo, emptyList()),
+            ),
+            rawName = "ai",
+            nowMillis = day(10),
+        )
+        assertTrue(mixedExisting is BatchTagPlan.Ready)
+        val existingReady = mixedExisting as BatchTagPlan.Ready
+        assertEquals("AI", existingReady.canonicalName)
+        assertEquals(TagPool.Active, existingReady.updatedWord?.pool)
     }
 }

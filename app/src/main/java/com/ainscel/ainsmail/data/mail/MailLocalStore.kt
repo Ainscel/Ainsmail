@@ -2,16 +2,18 @@ package com.ainscel.ainsmail.data.mail
 
 import android.content.Context
 import android.util.Log
-import com.ainscel.ainsmail.model.MAIL_TAG_LIMIT
+import com.ainscel.ainsmail.model.BatchTagPlan
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.ManualTagAddOutcome
 import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagPool
+import com.ainscel.ainsmail.model.TagTargetInput
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.model.addManualTag
 import com.ainscel.ainsmail.model.normalizeTagKey
-import com.ainscel.ainsmail.model.recordTagUsage
+import com.ainscel.ainsmail.model.planBatchTagAddition
+import com.ainscel.ainsmail.model.sanitizeTagName
 import com.ainscel.ainsmail.model.starterTagWords
 import com.ainscel.ainsmail.model.sweepTagCatalog
 import kotlinx.coroutines.CancellationException
@@ -83,13 +85,21 @@ class MailLocalStore(
                 val starter = starterTagWords(nowMillis).map { it.toEntity() }
                 dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starter)
                 sweepUnlocked(nowMillis)
+                lastSweptAt = nowMillis
             }
         }
 
-    /** 检查活跃转陈旧、待定过期与衰减。没有任何词变化时不写库。 */
-    suspend fun sweepTagCatalog(nowMillis: Long = System.currentTimeMillis()) = writes.withLock {
+    /** 检查活跃转陈旧、待定过期与衰减。没有任何词变化时不写库；非强制调用在短时间窗内节流跳过。 */
+    suspend fun sweepTagCatalog(
+        nowMillis: Long = System.currentTimeMillis(),
+        force: Boolean = false,
+    ) = writes.withLock {
+        if (!force && lastSweptAt > 0L && nowMillis - lastSweptAt in 0L until SWEEP_THROTTLE_MS) {
+            return@withLock
+        }
         withContext(io) {
             sweepUnlocked(nowMillis)
+            lastSweptAt = nowMillis
         }
     }
 
@@ -104,48 +114,42 @@ class MailLocalStore(
     }
 
     /**
-     * 手动给一批邮件打标签：按 10.4 规则刷新词池（已有词沿用原池与原大小写，新词进待定池），
-     * 并原子写回邮件标签列。
+     * 手动给一批邮件打标签：复用 [planBatchTagAddition] 校验并按 10.4 规则刷新词池，
+     * 再原子写回邮件标签列。返回 false 表示数据库状态不再满足写入条件。
      */
     suspend fun applyManualTag(
         mailIds: List<String>,
         rawName: String,
         nowMillis: Long = System.currentTimeMillis(),
-    ) {
-        val trimmed = rawName.trim()
-        if (mailIds.isEmpty() || trimmed.isEmpty()) return
-        writes.withLock {
+    ): Boolean {
+        val cleaned = sanitizeTagName(rawName)
+        if (mailIds.isEmpty() || cleaned.isEmpty()) return false
+        return writes.withLock {
             withContext(io) {
-                val targets = dao.findHeaders(mailIds)
-                if (targets.isEmpty()) return@withContext
-                val types = targets.mapNotNull { row ->
-                    row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
+                val rows = dao.findHeaders(mailIds)
+                if (rows.isEmpty()) return@withContext false
+                val targets = rows.map { row ->
+                    TagTargetInput(
+                        id = row.id,
+                        type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() },
+                        tagNames = decodeTagNames(row.tagNamesCsv),
+                    )
                 }
-                if (types.size != targets.size) return@withContext
                 val catalog = loadCatalogUnlocked()
-                val existing = catalog.find(trimmed)
-                val poolType = existing?.type ?: types.toSet().singleOrNull() ?: return@withContext
-                val canonical = existing?.name ?: trimmed
-                val key = normalizeTagKey(canonical)
-
-                val updates = ArrayList<Pair<String, String>>(targets.size)
-                for (row in targets) {
-                    val current = decodeTagNames(row.tagNamesCsv)
-                    if (current.any { normalizeTagKey(it) == key }) continue
-                    if (current.size >= MAIL_TAG_LIMIT) return@withContext
-                    updates.add(row.id to encodeTagNames(current + canonical))
+                when (val plan = planBatchTagAddition(catalog, targets, cleaned, nowMillis)) {
+                    BatchTagPlan.AlreadyTagged -> true
+                    is BatchTagPlan.Ready -> {
+                        val updates = plan.updatedTagsById.map { (id, tags) -> id to encodeTagNames(tags) }
+                        dao.commitManualTagUsage(plan.updatedWord?.toEntity(), updates)
+                        true
+                    }
+                    BatchTagPlan.Blank,
+                    BatchTagPlan.EmptyTargets,
+                    BatchTagPlan.NeedsType,
+                    BatchTagPlan.AtLimit,
+                    BatchTagPlan.MixedTypes,
+                    -> false
                 }
-                if (updates.isEmpty()) return@withContext
-
-                val usage = recordTagUsage(
-                    catalog = catalog,
-                    rawName = canonical,
-                    mailType = poolType,
-                    eventTimeMillis = nowMillis,
-                    nowMillis = nowMillis,
-                )
-                val updatedWord = usage.catalog.find(canonical)?.toEntity()
-                dao.commitManualTagUsage(updatedWord, updates)
             }
         }
     }
@@ -426,7 +430,9 @@ class MailLocalStore(
     private companion object {
         const val TAG = "AinsmailSync"
         const val META_TAGS_SEEDED = "tag_catalog_seeded"
+        const val SWEEP_THROTTLE_MS = 5L * 60L * 1000L
         val writes = Mutex()
+        var lastSweptAt = 0L
         val early = HashMap<String, EarlyLocal>()
         val headersSignal = MutableSharedFlow<Unit>(
             extraBufferCapacity = 1,

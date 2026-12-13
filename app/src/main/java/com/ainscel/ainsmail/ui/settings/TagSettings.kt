@@ -41,7 +41,7 @@ import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TAG_PENDING_PROMOTE_COUNT
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
-import com.ainscel.ainsmail.ui.mailbox.title
+import com.ainscel.ainsmail.ui.title
 
 /** 设置 -> 标签栏目：按类型管理活跃、待定、陈旧三个池。 */
 @OptIn(ExperimentalLayoutApi::class)
@@ -49,17 +49,18 @@ import com.ainscel.ainsmail.ui.mailbox.title
 fun TagSettings(
     state: TagSettingsUiState,
     onSelectType: (MailType) -> Unit,
-    onAddWord: (rawName: String, pool: TagPool, onAdded: () -> Unit) -> Unit,
-    onDeleteWord: (TagWord) -> Unit,
+    onOpenAddDialog: (TagPool) -> Unit,
+    onDismissAddDialog: () -> Unit,
+    onConfirmAddWord: (String) -> Unit,
+    onClearAddError: () -> Unit,
+    onDeleteWord: (String) -> Unit,
     claimNotice: (Long) -> Boolean,
     title: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
-    var addingPool by rememberSaveable { mutableStateOf<TagPool?>(null) }
-    var draftName by rememberSaveable { mutableStateOf("") }
-    var deletingWord by remember { mutableStateOf<TagWord?>(null) }
+    var deletingWordName by rememberSaveable { mutableStateOf<String?>(null) }
 
     val noticeText = state.notice?.let { noticeMessage(it) }
     LaunchedEffect(state.notice?.tick) {
@@ -96,11 +97,8 @@ fun TagSettings(
                     hint = stringResource(R.string.settings_tags_active_hint),
                     words = state.activeWords,
                     showPendingCount = false,
-                    onAdd = {
-                        draftName = ""
-                        addingPool = TagPool.Active
-                    },
-                    onDelete = { deletingWord = it },
+                    onAdd = { onOpenAddDialog(TagPool.Active) },
+                    onDelete = { deletingWordName = it.name },
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -110,11 +108,8 @@ fun TagSettings(
                     hint = stringResource(R.string.settings_tags_pending_hint),
                     words = state.pendingWords,
                     showPendingCount = true,
-                    onAdd = {
-                        draftName = ""
-                        addingPool = TagPool.Pending
-                    },
-                    onDelete = { deletingWord = it },
+                    onAdd = { onOpenAddDialog(TagPool.Pending) },
+                    onDelete = { deletingWordName = it.name },
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -125,7 +120,7 @@ fun TagSettings(
                     words = state.staleWords,
                     showPendingCount = false,
                     onAdd = null,
-                    onDelete = { deletingWord = it },
+                    onDelete = { deletingWordName = it.name },
                 )
             }
 
@@ -136,30 +131,27 @@ fun TagSettings(
         }
     }
 
-    val targetPool = addingPool
+    val targetPool = state.addingPool
     if (targetPool != null) {
         AddTagWordDialog(
             type = state.selectedType,
             pool = targetPool,
-            draft = draftName,
-            onDraft = { draftName = it },
-            onDismiss = { addingPool = null },
-            onConfirm = {
-                onAddWord(draftName, targetPool) {
-                    draftName = ""
-                    addingPool = null
-                }
-            },
+            saving = state.saving,
+            error = state.addError,
+            onClearError = onClearAddError,
+            onDismiss = onDismissAddDialog,
+            onConfirm = onConfirmAddWord,
         )
     }
 
-    val toDelete = deletingWord
+    val toDelete = deletingWordName
     if (toDelete != null) {
         DeleteTagWordDialog(
-            word = toDelete,
-            onDismiss = { deletingWord = null },
+            wordName = toDelete,
+            saving = state.saving,
+            onDismiss = { deletingWordName = null },
             onConfirm = {
-                deletingWord = null
+                deletingWordName = null
                 onDeleteWord(toDelete)
             },
         )
@@ -242,27 +234,40 @@ private fun TagPoolSection(
 private fun AddTagWordDialog(
     type: MailType,
     pool: TagPool,
-    draft: String,
-    onDraft: (String) -> Unit,
+    saving: Boolean,
+    error: TagAddError?,
+    onClearError: () -> Unit,
     onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
+    onConfirm: (String) -> Unit,
 ) {
+    var draft by rememberSaveable(type, pool) { mutableStateOf("") }
     val typeLabel = stringResource(type.title())
     val poolLabel = stringResource(pool.title())
+    val errorText = error?.let { addErrorMessage(it) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.settings_tags_add_title, typeLabel, poolLabel)) },
         text = {
             OutlinedTextField(
                 value = draft,
-                onValueChange = onDraft,
+                onValueChange = {
+                    draft = it
+                    onClearError()
+                },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text(stringResource(R.string.list_tag_hint)) },
+                isError = errorText != null,
+                supportingText = errorText?.let { message -> { Text(message) } },
                 singleLine = true,
             )
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(stringResource(R.string.list_tag_add)) }
+            TextButton(
+                onClick = { onConfirm(draft) },
+                enabled = !saving,
+            ) {
+                Text(stringResource(R.string.list_tag_add))
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.list_cancel)) }
@@ -272,16 +277,22 @@ private fun AddTagWordDialog(
 
 @Composable
 private fun DeleteTagWordDialog(
-    word: TagWord,
+    wordName: String,
+    saving: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.settings_tags_delete_title, word.name)) },
+        title = { Text(stringResource(R.string.settings_tags_delete_title, wordName)) },
         text = { Text(stringResource(R.string.settings_tags_delete_body)) },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(stringResource(R.string.list_delete)) }
+            TextButton(
+                onClick = onConfirm,
+                enabled = !saving,
+            ) {
+                Text(stringResource(R.string.list_delete))
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.list_cancel)) }
@@ -290,15 +301,20 @@ private fun DeleteTagWordDialog(
 }
 
 @Composable
+private fun addErrorMessage(error: TagAddError): String = when (error) {
+    TagAddError.Blank -> stringResource(R.string.settings_tags_blank)
+    is TagAddError.Duplicate -> stringResource(
+        R.string.settings_tags_duplicate,
+        error.existingName,
+        stringResource(error.existingType.title()),
+        stringResource(error.existingPool.title()),
+    )
+    TagAddError.Failed -> stringResource(R.string.settings_tags_failed)
+}
+
+@Composable
 private fun noticeMessage(notice: TagSettingsNotice): String = when (notice) {
     is TagSettingsNotice.Added -> stringResource(R.string.settings_tags_added, notice.name)
-    is TagSettingsNotice.Blank -> stringResource(R.string.settings_tags_blank)
-    is TagSettingsNotice.Duplicate -> stringResource(
-        R.string.settings_tags_duplicate,
-        notice.existingName,
-        stringResource(notice.existingType.title()),
-        stringResource(notice.existingPool.title()),
-    )
     is TagSettingsNotice.Deleted -> stringResource(R.string.settings_tags_deleted, notice.name)
     is TagSettingsNotice.Failed -> stringResource(R.string.settings_tags_failed)
 }

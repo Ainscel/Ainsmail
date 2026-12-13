@@ -23,22 +23,20 @@ data class LocalFlags(
     val archived: Boolean? = null,
     val locallyDeleted: Boolean? = null,
     val type: MailType? = null,
-    val hasTypeOverride: Boolean = false,
     val tagNames: List<String>? = null,
 ) {
     val isEmpty: Boolean
         get() = unread == null &&
             archived == null &&
             locallyDeleted == null &&
-            !hasTypeOverride &&
+            type == null &&
             tagNames == null
 
     fun mergedWith(other: LocalFlags): LocalFlags = LocalFlags(
         unread = other.unread ?: unread,
         archived = other.archived ?: archived,
         locallyDeleted = other.locallyDeleted ?: locallyDeleted,
-        type = if (other.hasTypeOverride) other.type else type,
-        hasTypeOverride = hasTypeOverride || other.hasTypeOverride,
+        type = other.type ?: type,
         tagNames = other.tagNames ?: tagNames,
     )
 
@@ -47,9 +45,21 @@ data class LocalFlags(
         unread = unread?.takeIf { it != mail.unread },
         archived = archived?.takeIf { it != mail.archived },
         locallyDeleted = locallyDeleted?.takeIf { it != mail.locallyDeleted },
-        type = if (hasTypeOverride && type != mail.type) type else null,
-        hasTypeOverride = hasTypeOverride && type != mail.type,
+        type = type?.takeIf { it != mail.type },
         tagNames = tagNames?.takeIf { it != mail.tagNames },
+    )
+
+    /** 写库失败回滚时，仅清掉仍与失败期望值一致的字段，不误删后续新意图写入的覆盖。 */
+    fun withoutMatching(failed: LocalFlags): LocalFlags = LocalFlags(
+        unread = if (failed.unread != null && unread == failed.unread) null else unread,
+        archived = if (failed.archived != null && archived == failed.archived) null else archived,
+        locallyDeleted = if (failed.locallyDeleted != null && locallyDeleted == failed.locallyDeleted) {
+            null
+        } else {
+            locallyDeleted
+        },
+        type = if (failed.type != null && type == failed.type) null else type,
+        tagNames = if (failed.tagNames != null && tagNames == failed.tagNames) null else tagNames,
     )
 }
 
@@ -108,7 +118,7 @@ fun mergeSnapshot(
                         unread = remaining.unread ?: base.unread,
                         archived = remaining.archived ?: base.archived,
                         locallyDeleted = remaining.locallyDeleted ?: base.locallyDeleted,
-                        type = if (remaining.hasTypeOverride) remaining.type else base.type,
+                        type = remaining.type ?: base.type,
                         tagNames = remaining.tagNames ?: base.tagNames,
                     ),
                 )

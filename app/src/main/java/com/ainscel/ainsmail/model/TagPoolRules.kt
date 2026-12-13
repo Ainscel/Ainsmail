@@ -29,10 +29,72 @@ sealed interface ManualTagAddOutcome {
     data class Duplicate(val existing: TagWord) : ManualTagAddOutcome
 }
 
-data class ManualTagRemoveOutcome(
-    val catalog: TagCatalog,
-    val removed: TagWord?,
+data class TagTargetInput(
+    val id: String,
+    val type: MailType?,
+    val tagNames: List<String>,
 )
+
+sealed interface BatchTagPlan {
+    data object Blank : BatchTagPlan
+    data object EmptyTargets : BatchTagPlan
+    data object NeedsType : BatchTagPlan
+    data object AtLimit : BatchTagPlan
+    data object MixedTypes : BatchTagPlan
+    /** 所有目标邮件均已含该标签，无需写邮件也不刷新词池。 */
+    data object AlreadyTagged : BatchTagPlan
+    data class Ready(
+        val canonicalName: String,
+        val catalog: TagCatalog,
+        val updatedWord: TagWord?,
+        val updatedTagsById: Map<String, List<String>>,
+    ) : BatchTagPlan
+}
+
+/**
+ * 批量给邮件打标签的统一校验与规划（UI 归约与本地持久化共用，避免规则漂移）。
+ */
+fun planBatchTagAddition(
+    catalog: TagCatalog,
+    targets: List<TagTargetInput>,
+    rawName: String,
+    nowMillis: Long,
+): BatchTagPlan {
+    val cleaned = sanitizeTagName(rawName)
+    if (cleaned.isEmpty()) return BatchTagPlan.Blank
+    if (targets.isEmpty()) return BatchTagPlan.EmptyTargets
+    if (targets.any { it.type == null }) return BatchTagPlan.NeedsType
+
+    val existing = catalog.find(cleaned)
+    val canonical = existing?.name ?: cleaned
+    val key = normalizeTagKey(canonical)
+
+    val updates = LinkedHashMap<String, List<String>>(targets.size)
+    for (target in targets) {
+        if (target.tagNames.any { normalizeTagKey(it) == key }) continue
+        if (target.tagNames.size >= MAIL_TAG_LIMIT) return BatchTagPlan.AtLimit
+        updates[target.id] = target.tagNames + canonical
+    }
+    if (updates.isEmpty()) return BatchTagPlan.AlreadyTagged
+
+    val poolType = existing?.type
+        ?: targets.mapNotNull { it.type }.toSet().singleOrNull()
+        ?: return BatchTagPlan.MixedTypes
+
+    val usage = recordTagUsage(
+        catalog = catalog,
+        rawName = canonical,
+        mailType = poolType,
+        eventTimeMillis = nowMillis,
+        nowMillis = nowMillis,
+    )
+    return BatchTagPlan.Ready(
+        canonicalName = canonical,
+        catalog = usage.catalog,
+        updatedWord = usage.catalog.find(canonical),
+        updatedTagsById = updates,
+    )
+}
 
 /**
  * 邮件使用一个标签后更新标签池（模型返回与手动打标共用）。
@@ -48,7 +110,7 @@ fun recordTagUsage(
     eventTimeMillis: Long,
     nowMillis: Long,
 ): TagUsageOutcome {
-    val trimmed = rawName.trim()
+    val trimmed = sanitizeTagName(rawName)
     if (trimmed.isEmpty()) return TagUsageOutcome(catalog, null)
     val triggerAt = if (eventTimeMillis > 0L) eventTimeMillis else nowMillis
     val key = normalizeTagKey(trimmed)
@@ -164,7 +226,7 @@ fun addManualTag(
     nowMillis: Long,
 ): ManualTagAddOutcome {
     if (targetPool == TagPool.Stale) return ManualTagAddOutcome.StaleDisallowed
-    val trimmed = rawName.trim()
+    val trimmed = sanitizeTagName(rawName)
     if (trimmed.isEmpty()) return ManualTagAddOutcome.Blank
     catalog.find(trimmed)?.let { return ManualTagAddOutcome.Duplicate(it) }
     val word = when (targetPool) {
@@ -192,18 +254,6 @@ fun addManualTag(
     )
 }
 
-/** 设置里手动删除标签（活跃、待定、陈旧均可删除）。 */
-fun removeManualTag(catalog: TagCatalog, name: String): ManualTagRemoveOutcome {
-    val key = normalizeTagKey(name)
-    if (key.isEmpty()) return ManualTagRemoveOutcome(catalog, null)
-    val index = catalog.words.indexOfFirst { normalizeTagKey(it.name) == key }
-    if (index < 0) return ManualTagRemoveOutcome(catalog, null)
-    val removed = catalog.words[index]
-    val nextWords = catalog.words.toMutableList()
-    nextWords.removeAt(index)
-    return ManualTagRemoveOutcome(catalog = catalog.copy(words = nextWords), removed = removed)
-}
-
 private fun advancePending(existing: TagWord, triggerAt: Long, nowMillis: Long): TagWord {
     val count = existing.pendingCount.coerceAtLeast(1)
     if (existing.lastUsedAt <= 0L) {
@@ -221,7 +271,8 @@ private fun advancePending(existing: TagWord, triggerAt: Long, nowMillis: Long):
     }
     val diff = triggerAt - existing.lastUsedAt
     if (diff < 0L) {
-        // 历史邮件乱序到达：24 小时内去抖；超出 24 小时计次，但不产生负间隔也不拉低已有平均间隔。
+        // 历史邮件乱序到达：仅与最近一次触发做 24h 去抖，不产生负间隔也不拉低已有平均间隔。
+        // 批量分类历史邮件时应按 timeMillis 升序喂入，避免同一天多封旧信绕过去抖连续计次。
         if (-diff < TAG_PENDING_DEBOUNCE_MS) return existing
         val nextCount = count + 1
         return if (nextCount >= TAG_PENDING_PROMOTE_COUNT) {

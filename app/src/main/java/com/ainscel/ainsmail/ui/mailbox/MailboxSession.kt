@@ -25,9 +25,6 @@ sealed interface Notice {
 
     data class Deleted(override val id: Long) : Notice
     data class Archived(override val id: Long) : Notice
-    data class TagLimit(override val id: Long) : Notice
-    data class TagNeedsType(override val id: Long) : Notice
-    data class TagMixedTypes(override val id: Long) : Notice
     data class NeedsReauth(override val id: Long, val accountId: String) : Notice
     data class SyncFailed(override val id: Long) : Notice
 

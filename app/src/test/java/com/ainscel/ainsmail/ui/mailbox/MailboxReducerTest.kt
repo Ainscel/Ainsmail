@@ -137,7 +137,7 @@ class MailboxReducerTest {
         assertEquals(emptyList<String>(), outcome.session.mail("a").tagNames)
         assertNull(outcome.session.catalog.find("课程"))
         assertEquals(setOf("a", "b"), outcome.session.selectedIds)
-        assertEquals(Notice.TagMixedTypes(3L), outcome.session.notice)
+        assertNull(outcome.session.notice)
     }
 
     @Test
@@ -146,13 +146,13 @@ class MailboxReducerTest {
         val limited = reduce(full, MailboxIntent.AddTag("四"), 1L)
         assertEquals(AddTagResult.AtLimit, limited.tagResult)
         assertEquals(listOf("一", "二", "三"), limited.session.mail("a").tagNames)
-        assertEquals(Notice.TagLimit(1L), limited.session.notice)
+        assertNull(limited.session.notice)
 
         val untyped = session(mail("a", type = null)).selecting("a")
         val needsType = reduce(untyped, MailboxIntent.AddTag("课程"), 2L)
         assertEquals(AddTagResult.NeedsType, needsType.tagResult)
         assertEquals(emptyList<String>(), needsType.session.mail("a").tagNames)
-        assertEquals(Notice.TagNeedsType(2L), needsType.session.notice)
+        assertNull(needsType.session.notice)
 
         val blank = reduce(full, MailboxIntent.AddTag("  "), 3L)
         assertEquals(AddTagResult.Blank, blank.tagResult)
@@ -213,12 +213,15 @@ class MailboxReducerTest {
     }
 
     @Test
-    fun realAccountsDropSampleMailAndUnknownScope() {
+    fun realAccountsDropSampleMailCatalogFiltersAndUnknownScope() {
         val session = MailboxSession(
             accounts = listOf(Account("a1", "甲", "a@qq.com", Provider.Qq)),
-            mails = listOf(mail("a")),
-            catalog = TagCatalog(emptyList()),
+            mails = listOf(mail("a", tagNames = listOf("航司"))),
+            catalog = TagCatalog(listOf(TagWord("航司", MailType.Promo, TagPool.Active))),
             scope = MailboxScope.Account("a1"),
+            readFilter = ReadFilter.Unread,
+            selectedTags = setOf("航司"),
+            typeFilter = MailType.Promo,
             multiSelect = true,
             selectedIds = setOf("a"),
         )
@@ -226,7 +229,11 @@ class MailboxReducerTest {
         val next = reduce(session, MailboxIntent.UseRealAccounts(listOf(real)), 1L).session
 
         assertTrue(next.mails.isEmpty())
+        assertTrue(next.catalog.words.isEmpty())
         assertEquals(MailboxScope.All, next.scope)
+        assertEquals(ReadFilter.Any, next.readFilter)
+        assertTrue(next.selectedTags.isEmpty())
+        assertNull(next.typeFilter)
         assertEquals(listOf(real), next.accounts)
         assertTrue(next.selectedIds.isEmpty())
         assertNull(next.undo)
@@ -405,15 +412,16 @@ class MailboxReducerTest {
     }
 
     @Test
-    fun replaceCatalogPrunesDeletedSelectedFilterTags() {
+    fun replaceCatalogPrunesDeletedSelectedFilterTagsEvenBeforeMailSnapshotArrives() {
         val initialCatalog = TagCatalog(
             listOf(
                 TagWord("AI", MailType.Important, TagPool.Active),
                 TagWord("同事", MailType.Important, TagPool.Active),
             ),
         )
+        // 模拟删标事务后词表 Flow 先于邮件 Flow 到达：邮件上暂时仍有 "AI"，但筛选必须立即裁剪。
         val session = session(
-            mail("a", tagNames = listOf("同事")),
+            mail("a", tagNames = listOf("AI", "同事")),
             catalog = initialCatalog,
         ).copy(selectedTags = setOf("AI", "同事"))
 
@@ -425,6 +433,38 @@ class MailboxReducerTest {
             noticeId = 1L,
         ).session
         assertEquals(setOf("同事"), updated.selectedTags)
+    }
+
+    @Test
+    fun retaggingAlreadyTaggedMailDoesNotMutateCatalog() {
+        val catalog = TagCatalog(listOf(TagWord("AI", MailType.Important, TagPool.Stale, lastUsedAt = 1L)))
+        val session = session(
+            mail("a", type = MailType.Important, tagNames = listOf("AI")),
+            catalog = catalog,
+        ).selecting("a")
+
+        val outcome = reduce(session, MailboxIntent.AddTag("ai"), noticeId = 1L, nowMillis = 2_000L)
+        assertEquals(AddTagResult.Added, outcome.tagResult)
+        assertEquals(TagPool.Stale, outcome.session.catalog.find("AI")?.pool)
+        assertEquals(1L, outcome.session.catalog.find("AI")?.lastUsedAt)
+        assertTrue(outcome.session.selectedIds.isEmpty())
+    }
+
+    @Test
+    fun tagFilterMatchesAndTogglesCaseInsensitively() {
+        val catalog = TagCatalog(listOf(TagWord("AI", MailType.Important, TagPool.Active)))
+        val session = session(
+            mail("a", tagNames = listOf("ai")),
+            mail("b", tagNames = listOf("其他")),
+            catalog = catalog,
+        )
+
+        val filtered = reduce(session, MailboxIntent.ToggleTagFilter("AI"), noticeId = 1L).session
+        assertEquals(setOf("a"), filtered.visibleMails().ids())
+
+        val toggledOff = reduce(filtered, MailboxIntent.ToggleTagFilter("ai"), noticeId = 2L).session
+        assertTrue(toggledOff.selectedTags.isEmpty())
+        assertEquals(setOf("a", "b"), toggledOff.visibleMails().ids())
     }
 }
 

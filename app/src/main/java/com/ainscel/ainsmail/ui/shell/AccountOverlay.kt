@@ -30,7 +30,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.ui.mailbox.AccountUi
-import com.ainscel.ainsmail.ui.mailbox.title
+import com.ainscel.ainsmail.ui.title
 import kotlin.math.abs
 import kotlin.math.roundToInt
 

@@ -53,7 +53,9 @@ import com.ainscel.ainsmail.ui.detail.ReaderBodyPort
 import com.ainscel.ainsmail.ui.mailbox.BodyWash
 import com.ainscel.ainsmail.ui.mailbox.InitialSyncResult
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
+import com.ainscel.ainsmail.ui.mailbox.MailboxStorePort
 import com.ainscel.ainsmail.ui.mailbox.MailboxSyncHint
+import com.ainscel.ainsmail.ui.mailbox.MailboxSyncPort
 import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
 import com.ainscel.ainsmail.ui.settings.TagSettingsPort
 import com.ainscel.ainsmail.ui.shell.AccountOverlay
@@ -94,14 +96,16 @@ fun MailApp(
         )
     }
     val mailboxFactory = remember(graph, bodyWash) {
-        MailboxViewModel.factory(
-            accounts = SampleAccounts,
-            mails = sampleMails(System.currentTimeMillis()),
-            catalog = sampleCatalog(),
-            book = book,
+        val storePort = MailboxStorePort(
             observeMails = mailStore::observeMails,
             observeCatalog = mailStore::observeTagCatalog,
             initTagCatalog = { mailStore.ensureTagCatalogSeededAndSweep() },
+            persistMails = mailStore::persistLocalMails,
+            persistMailTypes = mailStore::setMailTypes,
+            persistManualTag = { ids, raw -> mailStore.applyManualTag(ids, raw) },
+            clearStoredMail = mailStore::clearMailCache,
+        )
+        val syncPort = MailboxSyncPort(
             syncAccounts = { ids -> initialSync(mailStore, firstSync, ids) },
             watchScope = { ids, section, onHint, onInitialPullDone ->
                 liveSync.watch(
@@ -112,11 +116,15 @@ fun MailApp(
                 )
             },
             pushSeen = liveSync::pushSeen,
-            persistMails = mailStore::persistLocalMails,
-            persistMailTypes = mailStore::setMailTypes,
-            persistManualTag = { ids, raw -> mailStore.applyManualTag(ids, raw) },
             forgetAccounts = firstSync::forgetAccounts,
-            clearStoredMail = mailStore::clearMailCache,
+        )
+        MailboxViewModel.factory(
+            accounts = SampleAccounts,
+            mails = sampleMails(System.currentTimeMillis()),
+            catalog = sampleCatalog(),
+            book = book,
+            store = storePort,
+            sync = syncPort,
             bodyWash = bodyWash,
             display = display,
             io = Dispatchers.IO,

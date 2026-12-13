@@ -32,6 +32,12 @@ data class BodyProcessedUpdate(
     val preview: String,
 )
 
+/** 级联删标时仅读取的轻量投影，避免 SELECT * 加载整行信头。 */
+data class MailTagRef(
+    val id: String,
+    val tagNamesCsv: String,
+)
+
 @Dao
 interface MailDao {
     @Query("SELECT * FROM mail_headers ORDER BY timeMillis DESC")
@@ -284,13 +290,13 @@ interface MailDao {
     @Query("UPDATE mail_headers SET tagNamesCsv = :tagNamesCsv WHERE id = :id")
     suspend fun updateMailTags(id: String, tagNamesCsv: String)
 
-    @Query("SELECT * FROM mail_headers WHERE tagNamesCsv != ''")
-    suspend fun taggedHeaders(): List<MailHeaderEntity>
+    @Query("SELECT id, tagNamesCsv FROM mail_headers WHERE tagNamesCsv != ''")
+    suspend fun taggedHeaders(): List<MailTagRef>
 
-    @Query("SELECT * FROM tag_words ORDER BY rowid ASC")
+    @Query("SELECT * FROM tag_words ORDER BY lastUsedAt DESC, normalizedName ASC")
     fun observeTagWords(): Flow<List<TagWordEntity>>
 
-    @Query("SELECT * FROM tag_words ORDER BY rowid ASC")
+    @Query("SELECT * FROM tag_words ORDER BY lastUsedAt DESC, normalizedName ASC")
     suspend fun allTagWords(): List<TagWordEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

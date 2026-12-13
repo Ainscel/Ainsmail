@@ -9,6 +9,7 @@ import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.model.normalizeTagKey
+import com.ainscel.ainsmail.model.sanitizeTagName
 
 const val CLASSIFICATION_NONE = 0
 const val CLASSIFICATION_MODEL = 1
@@ -116,7 +117,7 @@ fun encodeTagNames(tags: List<String>): String {
     val seen = HashSet<String>(tags.size)
     val cleaned = ArrayList<String>(tags.size)
     for (raw in tags) {
-        val trimmed = raw.replace(TAG_SEPARATOR, ' ').trim()
+        val trimmed = sanitizeTagName(raw)
         val key = normalizeTagKey(trimmed)
         if (key.isEmpty() || !seen.add(key)) continue
         cleaned.add(trimmed)
@@ -126,7 +127,7 @@ fun encodeTagNames(tags: List<String>): String {
 
 fun TagWord.toEntity(): TagWordEntity = TagWordEntity(
     normalizedName = normalizeTagKey(name),
-    name = name.trim(),
+    name = sanitizeTagName(name),
     typeName = type.name,
     poolName = pool.name,
     lastUsedAt = lastUsedAt,
