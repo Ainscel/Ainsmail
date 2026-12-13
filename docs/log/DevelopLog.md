@@ -795,3 +795,14 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **消除方案 B 静默跳回困惑**：`TagPoolAiService` 暴露 `bootstrapRunning` 与 `bootstrapResults` 流，`TagSettingsViewModel` 实时订阅后台自动归纳进度与结果摘要，用户切换方案 B 时能直接看到「正在批量归纳…」及归纳出的新词清单。
 - **新增「最新邮件重新整理标签」**：`TagPoolRules` 新增 `planMailRetag`（保留原分类并按最新标签池替换旧标签，已留用标签不重复触发待定计次）；`MailDao` / `MailLocalStore` 补齐 `classifiedInboxMailsInWindow` 与原子事务 `commitRetagMail`；`TagPoolAiService` 抽离共享并发引擎 `runBatchTagPass` 供补打与重打复用；设置「标签」页增加带二次确认的「最新邮件重新整理标签」按钮。
 - 补充 `TagPoolRulesTest`、`TagPoolAiServiceTest`、`MailClassificationPipelineTest` 回归用例；`:app:testDebugUnitTest`（167 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。
+
+
+
+## 2026-12-13 23:57
+
+调整邮件列表行的标签位置：将标签（及等待分类时的「分类中」）从第一行时间左侧迁至内容预览下方的第四行，并改为左对齐。
+
+- **列表行布局调整**：`MailRow.kt` 的 `MailRowTextBlock` 将第一行右侧收口为仅展示时间戳（`timePlaceable`），发件人可见槽宽改为 `actualWidth - timePlaceable.width - MetaGap - dotPlaceable.width`，使第一行文字仅受时间戳挤压并在时间戳左侧淡出，不再被标签挤压。
+- **第四行标签左对齐与零重排**：有标签或处于「分类中」时在预览下方新增第四行，与标题、预览齐左排布（`Arrangement.spacedBy(6.dp)`），并复用 `zeroReflowFadeText` 保持宽屏拖动分界线零重排及窄栏右缘平滑淡出；无标签且非分类中时不占额外高度。
+- **标签芯片边界修整**：`MailRowDecor.kt` 移除 `TagChip` 原先为右对齐服务的内置 `padding(start = 4.dp)`，并将待定池虚线描边按半线宽内缩绘制，避免靠左贴边或底部被 `clipToBounds` 裁切。
+- 同步更新 `docs/prd/需求文档.md` 第 6.2 节；`:app:compileDebugKotlin` 与 `:app:testDebugUnitTest` 全部通过（零警告）。
