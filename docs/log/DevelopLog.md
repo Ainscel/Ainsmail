@@ -824,3 +824,11 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **列表时间分桶与近期日期显示**：`TimeBucket.kt` 将原先按自然周划分的「本周 / 一周前」改为按「近三天 / 本月更早」划分（与今天同年同月且不早于前天归「近三天」，同年同月更早归「本月更早」，月份作为强分割，跨月的昨天/前天直接归上个月或去年；绝对日期与相对日期共用同一分桶），同步清理不再使用的 `sameCalendarWeek`；`MailboxProjection.formatMailTime` 相对模式下改为仅对昨天/前天显示「昨天」「前天」，更早显示月日；同步更新 `strings.xml` 显示设置文案与 `DevelopTask.md` 0.1/0.2 描述。
 - **打开未读邮件自动标已读**：新增 `MailboxIntent.MarkMailRead(id)`，纳入 `LocalMailOverlay.writesLocalMail()` 与 `MailboxReducer.markMailRead`（已读邮件幂等跳过）；`MailNavHost` 在点击打开邮件及 `MailDetailRoute` 载入时触发，复用既有本地落库（`seenPending`）与 IMAP `\Seen` 异步回写链路。
 - 更新 `TimeBucketTest`、`WeekDateFormatTest` 并补充 `MailboxReducerTest.markMailReadUpdatesOnlyTargetUnreadMailAndWritesLocal`；`:app:compileDebugKotlin` 与 `:app:testDebugUnitTest` 全部通过（零警告）。
+
+
+## 2026-12-14 00:46
+
+对照 Task 4.2 / 4.3 最新逻辑，同步更新 `docs/prd/需求文档.md`（升至 0.7 版）与 `docs/tasks/DevelopTask.md`。未改业务代码。
+
+- **需求文档第 2、6.3、10、13、14 节**：消除旧版「并发最多 2 默认 1」「所有池无匹配才新增」「无条件显示分类中」等过时描述，补齐短词粒度示范与前缀缓存置顶、1～10 并发（默认 4）、收件箱最新 N 封自动分类上限（默认 30，超窗点开按需插队）、待定标签收集（独立开关 + 方案 A/B 互斥）、补打无标签/最新邮件重整理标签、AI 智能整理近义词合并及 Token 缓存命中统计。
+- **DevelopTask.md 第 4 节**：同步修订第 4 节总览（三段划分）、4.2 与 4.3 验收描述，消除独立开关与方案 A/B 互斥修改前留下的旧表述，并将专项链路检查的前置节点更新为 Task 4 全部收口。
