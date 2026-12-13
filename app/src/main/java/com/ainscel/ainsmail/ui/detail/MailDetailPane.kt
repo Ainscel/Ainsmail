@@ -102,6 +102,7 @@ fun MailDetailPane(
         val clearance = actionClearance(
             showOriginal = activeBody is ReaderBodyState.Markdown,
             showImages = canLoadImages,
+            showFullscreen = fullscreen != null,
         )
 
         var fadedToken by remember(mailId) { mutableLongStateOf(-1L) }
@@ -112,6 +113,12 @@ fun MailDetailPane(
             if (heightPx > 0) {
                 headerScroll.updateHeaderHeight(heightPx)
                 webHost.onHeaderMetrics(mailId, heightPx)
+            }
+        }
+        // 后台释放并重新创建 WebView 后，重放当前邮件已测得的标题高度，避免加载一直等高度回报。
+        LaunchedEffect(mailId, reader.webCreated, headerScroll.headerHeightPx) {
+            if (reader.webCreated && headerScroll.headerHeightPx > 0) {
+                webHost.onHeaderMetrics(mailId, headerScroll.headerHeightPx)
             }
         }
 
@@ -137,7 +144,6 @@ fun MailDetailPane(
                     MarkdownOrStatusCover(
                         mailId = mailId,
                         detail = detail,
-                        hasFullscreenButton = fullscreen != null,
                         body = activeBody,
                         bottomClearance = clearance,
                         onHeaderHeight = onHeaderHeight,
@@ -159,7 +165,6 @@ fun MailDetailPane(
                 DetailHeaderBlock(
                     mailId = mailId,
                     detail = detail,
-                    hasFullscreenButton = fullscreen != null,
                     onHeaderHeight = onHeaderHeight,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -175,12 +180,7 @@ fun MailDetailPane(
             }
         }
 
-        SplitFullscreenButton(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = MailChromeInset, end = MailChromeInset),
-        )
-        // 从下往上是编辑、删除、按原版式查看、加载图片。最底下那颗和列表分类胶囊处于同一高度。
+        // 从下往上是全屏（宽屏时）、编辑、删除、按原版式查看、加载图片。最底下那颗和列表分类胶囊处于同一高度。
         Column(
             Modifier
                 .align(Alignment.BottomEnd)
@@ -214,6 +214,7 @@ fun MailDetailPane(
                 description = stringResource(R.string.detail_edit),
                 onClick = onEdit,
             )
+            SplitFullscreenButton()
         }
     }
 }
@@ -222,7 +223,6 @@ fun MailDetailPane(
 private fun DetailHeaderContent(
     mailId: String,
     detail: MailDetailUi,
-    hasFullscreenButton: Boolean,
     onHeaderHeight: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -242,12 +242,7 @@ private fun DetailHeaderContent(
                     currentHeightCallback.value(height)
                 }
             }
-            .padding(
-                start = 20.dp,
-                end = 20.dp + if (hasFullscreenButton) MailCapsuleHeight else 0.dp,
-                top = 16.dp,
-                bottom = 16.dp,
-            ),
+            .padding(horizontal = 20.dp, vertical = 16.dp),
     ) {
         Text(text = detail.subject, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
@@ -267,7 +262,6 @@ private fun DetailHeaderContent(
 private fun DetailHeaderBlock(
     mailId: String,
     detail: MailDetailUi,
-    hasFullscreenButton: Boolean,
     onHeaderHeight: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -275,7 +269,6 @@ private fun DetailHeaderBlock(
         DetailHeaderContent(
             mailId = mailId,
             detail = detail,
-            hasFullscreenButton = hasFullscreenButton,
             onHeaderHeight = onHeaderHeight,
         )
     }
@@ -375,7 +368,6 @@ private fun SingleWebViewSlot(
 private fun MarkdownOrStatusCover(
     mailId: String,
     detail: MailDetailUi?,
-    hasFullscreenButton: Boolean,
     body: ReaderBodyState,
     bottomClearance: Dp,
     onHeaderHeight: (Int) -> Unit,
@@ -396,7 +388,6 @@ private fun MarkdownOrStatusCover(
                 DetailHeaderContent(
                     mailId = mailId,
                     detail = detail,
-                    hasFullscreenButton = hasFullscreenButton,
                     onHeaderHeight = onHeaderHeight,
                 )
             }
@@ -442,7 +433,6 @@ private fun FadingMarkdownCover(
     MarkdownOrStatusCover(
         mailId = mailId,
         detail = null,
-        hasFullscreenButton = false,
         body = ReaderBodyState.Markdown(markdown),
         bottomClearance = bottomClearance,
         onHeaderHeight = {},
@@ -450,10 +440,15 @@ private fun FadingMarkdownCover(
     )
 }
 
-private fun actionClearance(showOriginal: Boolean, showImages: Boolean): Dp {
+private fun actionClearance(
+    showOriginal: Boolean,
+    showImages: Boolean,
+    showFullscreen: Boolean,
+): Dp {
     var count = 2
     if (showOriginal) count++
     if (showImages) count++
+    if (showFullscreen) count++
     return MailCapsuleHeight * count + DetailActionGap * (count - 1) + MailChromeInset + 8.dp
 }
 

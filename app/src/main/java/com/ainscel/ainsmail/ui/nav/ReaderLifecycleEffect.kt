@@ -66,6 +66,9 @@ internal fun ReaderLifecycleEffect(
     val context = LocalContext.current
     val appContext = context.applicationContext
     val processLifecycle = remember { ProcessLifecycleOwner.get().lifecycle }
+    var appForeground by remember {
+        mutableStateOf(processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     var releaseTick by remember { mutableIntStateOf(0) }
 
     val listOrLayoutBusy = tracker.scrolling || tracker.resizing || overlay.animating
@@ -74,14 +77,16 @@ internal fun ReaderLifecycleEffect(
     }
 
     val interactionBusy = listOrLayoutBusy || tracker.pressed
-    LaunchedEffect(interactionBusy, reader.idleTick) {
+    LaunchedEffect(appForeground, interactionBusy, reader.idleTick) {
+        // 息屏/后台期间不创建也不加载 WebView，避免后台释放后又立刻重建或与 destroy 竞态。
+        if (!appForeground) return@LaunchedEffect
         if (interactionBusy) {
             reader.onInteractionBusy()
             return@LaunchedEffect
         }
         if (!reader.hasImmediateWebWork()) {
             delay(MailWebHost.IDLE_CREATE_MS)
-            if (tracker.scrolling || tracker.resizing || overlay.animating || tracker.pressed) {
+            if (!appForeground || tracker.scrolling || tracker.resizing || overlay.animating || tracker.pressed) {
                 reader.onInteractionBusy()
                 return@LaunchedEffect
             }
@@ -92,6 +97,11 @@ internal fun ReaderLifecycleEffect(
                 reader.onWebCreated(webHost.create(context))
             }
             is ReaderWebPolicy.IdleWork.LoadHtml -> {
+                // 防御性对齐：若底层实例已被释放，先同步状态机触发重建，避免永久卡在失败态。
+                if (!webHost.isCreated) {
+                    reader.onWebReleased()
+                    return@LaunchedEffect
+                }
                 val html = reader.cachedHtmlFor(work.mailId) ?: withContext(Dispatchers.IO) {
                     mailStore.readHtml(work.mailId)
                 }
@@ -117,10 +127,12 @@ internal fun ReaderLifecycleEffect(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     releaseJob?.cancel()
+                    appForeground = true
                     MailSyncGate.foreground = true
                     mailbox.setForeground(true)
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    appForeground = false
                     MailSyncGate.foreground = false
                     mailbox.setForeground(false)
                     releaseJob?.cancel()
@@ -134,12 +146,14 @@ internal fun ReaderLifecycleEffect(
         }
         processLifecycle.addObserver(observer)
         if (processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            appForeground = true
             MailSyncGate.foreground = true
             mailbox.setForeground(true)
         }
         onDispose {
             releaseJob?.cancel()
             processLifecycle.removeObserver(observer)
+            appForeground = false
             MailSyncGate.foreground = false
             mailbox.setForeground(false)
         }
@@ -168,10 +182,15 @@ internal fun ReaderLifecycleEffect(
 
     LaunchedEffect(releaseTick) {
         if (releaseTick == 0 || !webHost.isCreated) return@LaunchedEffect
-        // 先让界面退回 Markdown 并摘除 AndroidView，下一帧再销毁实例。
+        // 先让界面退回 Markdown 并摘除 AndroidView；
+        // 仅在前台（如低内存回调）才等下一帧，后台息屏没有 vsync，直接销毁避免拖到亮屏瞬间才误杀新状态。
         reader.onWebReleased()
-        withFrameNanos { }
-        webHost.destroy()
+        if (appForeground) {
+            withFrameNanos { }
+        }
+        if (!reader.uiState.webCreated) {
+            webHost.destroy()
+        }
     }
 
     ReaderHintEffect(

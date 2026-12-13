@@ -632,3 +632,18 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **1:1 顶部占位与宽表格独立缩放**：`MailHtmlWrapper` 改用 `width=device-width, initial-scale=1.0, user-scalable=yes` 保证 `.ainsmail-header-spacer` 永远 1:1 对齐原生标题高度（`MailWebHost.onHeaderMetrics` 按 `mailId` 精确同步每封信测量后的标题高度）；固定宽表格（如 600px）仅对内部 `.ainsmail-mail-content` 计算并应用 CSS `zoom`（配合横向滚动），不影响顶部与底部占位。
 - **标题区拖动直通**：`MailDetailPane` 通过窗口坐标 `forwardHeaderDragToWeb` 将原生标题区的上下拖动与甩动直接转发给 `webHost.scrollBy` / `flingBy`，无平移反馈抖动且保留长按选词；同步更新 `DetailHeaderScrollTest` 与 `MailHtmlWrapperTest`。
 - `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 14:51
+
+修复息屏超过 2 分钟触发后台 WebView 释放后，亮屏回到详情页永久退回 Markdown 且「按原版式查看」持续失败的竞态 Bug。
+
+- **根因**：后台满 2 分钟后 `ReaderLifecycleEffect` 触发 `reader.onWebReleased()` 并挂起在 `withFrameNanos { }`（息屏期间没有 vsync 帧）；`onWebReleased()` 递增 `idleTick` 使空闲调度在后台 300ms 后唤醒，误将尚未销毁的旧 `webView` 判为已创建（`policy.webCreated = true`）；直到用户再次亮屏首帧到来，`withFrameNanos` 才恢复并执行 `webHost.destroy()` 把底层 `webView` 置空，导致状态机与宿主彻底失步，后续点击「按原版式查看」因 `webView == null` 永远失败。
+- **修复**：`ReaderLifecycleEffect` 增加 `appForeground` 门控，后台期间禁止创建/加载 WebView；后台释放时不等待 `withFrameNanos` 直接销毁实例；`LoadHtml` 派发前补上 `!webHost.isCreated` 防御性对齐；`MailDetailPane` 在 WebView 重建后自动重放当前邮件的 `headerHeightPx` 给 `MailWebHost`。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 14:58
+
+将宽屏邮件详情页的全屏按钮从右上角移至右下角浮动按钮列的最下方。
+
+- `MailDetailPane` 将 `SplitFullscreenButton` 并入右下角操作列（位于编辑按钮之下、整列最下方），同时移除标题区原先为避让右上角全屏按钮预留的右侧额外边距，并把宽屏全屏按钮计入底部滚动留白 `actionClearance`。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
