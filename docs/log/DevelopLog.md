@@ -806,3 +806,12 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **第四行标签左对齐与零重排**：有标签或处于「分类中」时在预览下方新增第四行，与标题、预览齐左排布（`Arrangement.spacedBy(6.dp)`），并复用 `zeroReflowFadeText` 保持宽屏拖动分界线零重排及窄栏右缘平滑淡出；无标签且非分类中时不占额外高度。
 - **标签芯片边界修整**：`MailRowDecor.kt` 移除 `TagChip` 原先为右对齐服务的内置 `padding(start = 4.dp)`，并将待定池虚线描边按半线宽内缩绘制，避免靠左贴边或底部被 `clipToBounds` 裁切。
 - 同步更新 `docs/prd/需求文档.md` 第 6.2 节；`:app:compileDebugKotlin` 与 `:app:testDebugUnitTest` 全部通过（零警告）。
+
+
+## 2026-12-14 00:01
+
+调整邮件列表第四行左对齐标签的排列顺序：移除原先为右对齐服务的倒序（`asReversed()`），改为按池优先级从左到右排列。
+
+- **标签投影排序**：`MailboxProjection.kt` 新增 `projectRowTags`，取消 `mail.tagNames.asReversed()` 并按 `TagPool.ordinal` 稳定排序（活跃 → 陈旧 → 待定），确保左对齐时活跃标签始终在左、虚线待定标签在右，且同池内保持原顺序。
+- **单测与文档**：在 `MailboxReducerTest.kt` 新增 `projectedRowTagsPlaceActiveLeftAndPendingRightWhilePreservingPoolOrder` 回归用例；同步更新 `docs/prd/需求文档.md` 第 6.2 节。
+- `:app:compileDebugKotlin` 与 `:app:testDebugUnitTest` 全部通过（零警告）。

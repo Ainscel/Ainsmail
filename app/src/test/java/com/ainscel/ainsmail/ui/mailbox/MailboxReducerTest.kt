@@ -512,6 +512,50 @@ class MailboxReducerTest {
         assertTrue(windowed.getValue("n2").showClassifying)
         assertFalse(windowed.getValue("old3").showClassifying)
     }
+
+    @Test
+    fun projectedRowTagsPlaceActiveLeftAndPendingRightWhilePreservingPoolOrder() {
+        val catalog = TagCatalog(
+            listOf(
+                TagWord("AI", MailType.Important, TagPool.Active),
+                TagWord("同事", MailType.Important, TagPool.Active),
+                TagWord("账单", MailType.Notice, TagPool.Stale),
+                TagWord("纪要", MailType.Important, TagPool.Pending),
+            ),
+        )
+        val rows = project(
+            session = session(
+                mail("mixed", tagNames = listOf("纪要", "账单", "AI")),
+                mail("samePool", tagNames = listOf("同事", "AI")),
+                mail("unknownPending", tagNames = listOf("未入池新词", "AI")),
+                catalog = catalog,
+            ),
+            now = 0L,
+        ).list.entries.mailRows().associateBy { it.id }
+
+        assertEquals(
+            listOf(
+                TagChipUi("AI", TagPool.Active),
+                TagChipUi("账单", TagPool.Stale),
+                TagChipUi("纪要", TagPool.Pending),
+            ),
+            rows.getValue("mixed").tags,
+        )
+        assertEquals(
+            listOf(
+                TagChipUi("同事", TagPool.Active),
+                TagChipUi("AI", TagPool.Active),
+            ),
+            rows.getValue("samePool").tags,
+        )
+        assertEquals(
+            listOf(
+                TagChipUi("AI", TagPool.Active),
+                TagChipUi("未入池新词", TagPool.Pending),
+            ),
+            rows.getValue("unknownPending").tags,
+        )
+    }
 }
 
 private fun MailboxSession.selecting(vararg ids: String): MailboxSession =

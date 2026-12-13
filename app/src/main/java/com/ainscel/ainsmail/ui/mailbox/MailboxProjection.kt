@@ -10,6 +10,7 @@ import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.WeekDateStyle
 import com.ainscel.ainsmail.model.inScope
 import com.ainscel.ainsmail.model.inSection
+import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagPool
 import java.time.Instant
 import java.time.LocalDate
@@ -275,9 +276,7 @@ private fun toRow(
         accountLabel = account?.let { avatarLabel(it.name) }.orEmpty(),
         accountHue = account?.let { avatarHue(it.name) } ?: 0f,
         accountAvatar = if (showAccountBadge) account?.avatarFile else null,
-        tags = mail.tagNames.asReversed().map { name ->
-            TagChipUi(name, session.catalog.poolOf(name) ?: TagPool.Pending)
-        },
+        tags = projectRowTags(mail.tagNames, session.catalog),
         showClassifying = showClassifyingEnabled &&
             session.section == Section.Inbox &&
             session.typeFilter == null &&
@@ -285,6 +284,21 @@ private fun toRow(
             mail.id !in parkedClassifyingIds &&
             (classifyingWindowIds == null || mail.id in classifyingWindowIds),
     )
+}
+
+/**
+ * 左对齐标签行按池优先级从左到右排列：活跃 → 陈旧 → 待定；
+ * 同池内保持原顺序。
+ */
+private fun projectRowTags(tagNames: List<String>, catalog: TagCatalog): List<TagChipUi> {
+    if (tagNames.isEmpty()) return emptyList()
+    if (tagNames.size == 1) {
+        val name = tagNames[0]
+        return listOf(TagChipUi(name, catalog.poolOf(name) ?: TagPool.Pending))
+    }
+    return tagNames
+        .map { name -> TagChipUi(name, catalog.poolOf(name) ?: TagPool.Pending) }
+        .sortedBy { it.pool.ordinal }
 }
 
 private fun tagGroups(session: MailboxSession): List<TagGroupUi> {
