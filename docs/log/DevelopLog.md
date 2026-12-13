@@ -654,3 +654,16 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 
 - `MailDetailPane.DetailHeaderContent` 复用 `.clipToBounds().holdWidthUntilSettled()`，拖动期间标题按按下前宽度保持排版并按当前栏宽裁切，松手停稳后再重测宽度与高度并同步更新 WebView 顶部占位。
 - `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 15:27
+
+修复 `HoldWidth.kt` 在有界高度约束下把包裹内容高度的子组件撑成整屏高度的 Bug。
+
+- `HoldWidth.kt` 原本用 `if (constraints.hasBoundedHeight) constraints.maxHeight else placeable.height` 上报高度，导致挂上 `holdWidthUntilSettled()` 的 `DetailHeaderContent` 被强行撑成整屏高度，并把整屏高度传给了 WebView 顶部占位。改为直接使用 `placeable.height`，全屏子组件仍保持满屏，标题区恢复真实内容高度。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 15:32
+
+同步更新 `docs/prd/需求文档.md`（版本 0.4），消除与最新实现逻辑不一致的过时描述。
+
+- 更新第 2、4.2、5.2、7.7、8.1、9.1～9.3、11.2 及第 13 节验收：补齐 Gmail 多账号选号、多账号并发首拉与双栈回退、手动刷新入口、宽屏默认 40%/60% 与分界线拖动冻结标题与正文宽度、正文全屏按钮移至右下角操作列最下方、显示设置外链图片自动加载开关、WebView 前台门控与后台直接释放、已就绪切信零 Markdown 闪烁，以及 Gmail 单引擎标题联动滚动与宽表格正文独立缩放策略。

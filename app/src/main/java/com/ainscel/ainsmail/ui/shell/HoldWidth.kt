@@ -31,8 +31,7 @@ fun Modifier.holdWidthUntilSettled(): Modifier {
         val placeable = measurable.measure(
             constraints.copy(minWidth = width, maxWidth = width),
         )
-        val height = if (constraints.hasBoundedHeight) constraints.maxHeight else placeable.height
-        layout(live, height) {
+        layout(live, placeable.height) {
             placeable.placeRelative(0, 0)
         }
     }
