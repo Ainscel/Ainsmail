@@ -724,3 +724,10 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **同夹批量 `UID FETCH` 灌回**：`ImapTextFolderSession.fetchBatch` 通过 `IMAPFolder.doCommand` 先发 1 条 `UID FETCH <uids> (UID BODYSTRUCTURE)` 拿到整批结构，再按段号（如 `"1"`、`"2"`、`"1.2"`）分组下发 1～2 条批量 `UID FETCH <groupUids> (UID BODY.PEEK[section]<0.524288>)` 一次性流式灌回正文；`decodeTransferText` 对 512KB 截断的 Base64 尾端做 4 字符边界对齐裁剪，避免解码器整块抛异常；罕见 `message/rfc822` 嵌套或未命中响应自动回退单封拉取。
 - **批量落盘事务**：`MailDao` / `MailLocalStore` 新增 `markBodiesProcessed` 与 `saveBodies`，`MailBodyPipeline` 每洗满 4 封合并为 1 次 Room 事务提交，列表整批刷出预览，且仍保留单许可 CPU 清洗限流与点击即时抢占。
 - 扩充 `ImapTextFetchTest` 覆盖 RFC 3501 段号规划、附件跳过、Base64/QP/GB18030 与截断 Base64 恢复；`:app:testDebugUnitTest`（139 项）与 `:app:compileDebugKotlin` 全部通过（零警告）。
+
+## 2026-12-13 19:08
+
+按最新邮件拉取与调度优化方案同步更新 `docs/prd/需求文档.md`（版本 0.6）与 `docs/tasks/DevelopTask.md`。未改业务代码。
+
+- **需求文档第 4.2、8、10.6、11.2、13、14 节**：补充按结构选唯一正文段（有 `text/html` 跳过 `text/plain`）、256KB 分块拉取、事件驱动零轮询唤醒（含 `bodySaved` 衔接 Task 4.2）、按账号分轨并发与文件夹复用、同夹批量 `UID FETCH` 与小批事务写盘、单路 CPU 清洗限流、点开优先插队抢占、以及交互期暂缓 + 静止态短时快照合批等最新实现思路。
+- **DevelopTask.md 第 3.1 与 4.2 节**：同步修订 3.1 的正文拉取、分块解码、事件驱动批量洗涤与预览刷新描述，并在 4.2 明确由 `bodySaved` 事件零延迟唤醒分类队列。
