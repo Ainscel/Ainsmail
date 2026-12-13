@@ -5,6 +5,7 @@ import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.TagCatalog
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,34 +17,33 @@ class TimeBucketTest {
     private val zone = ZoneId.of("Asia/Shanghai")
 
     @Test
-    fun recentThreeDaysCoversTodayYesterdayAndTwoDaysAgoWithinSameMonth() {
+    fun recentThreeDaysWithinSameMonthHasNoBucket() {
         val today = at(2026, 12, 14, 15, 0)
-        assertEquals(TimeBucket.RecentThreeDays, timeBucket(at(2026, 12, 14, 0, 1), today, zone))
-        assertEquals(TimeBucket.RecentThreeDays, timeBucket(at(2026, 12, 13, 23, 59), today, zone))
-        assertEquals(TimeBucket.RecentThreeDays, timeBucket(at(2026, 12, 12, 0, 0), today, zone))
+        assertNull(timeBucket(at(2026, 12, 14, 0, 1), today, zone))
+        assertNull(timeBucket(at(2026, 12, 13, 23, 59), today, zone))
+        assertNull(timeBucket(at(2026, 12, 12, 0, 0), today, zone))
         assertEquals(TimeBucket.EarlierThisMonth, timeBucket(at(2026, 12, 11, 23, 59), today, zone))
-        assertEquals("近三天", TimeBucket.RecentThreeDays.label())
         assertEquals("本月更早", TimeBucket.EarlierThisMonth.label())
     }
 
     @Test
     fun yesterdayAndTwoDaysAgoInPreviousMonthBelongToPreviousMonth() {
-        // 2026-12-01 是月初：昨天 11-30、前天 11-29 归「十一月」。
+        // 2026-12-01 是月初：今天无分栏，昨天 11-30、前天 11-29 归「十一月」。
         val dec1 = at(2026, 12, 1, 10, 0)
-        assertEquals(TimeBucket.RecentThreeDays, timeBucket(at(2026, 12, 1, 0, 5), dec1, zone))
+        assertNull(timeBucket(at(2026, 12, 1, 0, 5), dec1, zone))
         assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 30, 23, 0), dec1, zone))
         assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 29, 23, 0), dec1, zone))
 
-        // 2026-12-02：今天、昨天在本月归「近三天」，前天 11-30 归「十一月」。
+        // 2026-12-02：今天、昨天在本月无分栏，前天 11-30 归「十一月」。
         val dec2 = at(2026, 12, 2, 10, 0)
-        assertEquals(TimeBucket.RecentThreeDays, timeBucket(at(2026, 12, 1, 9, 0), dec2, zone))
+        assertNull(timeBucket(at(2026, 12, 1, 9, 0), dec2, zone))
         assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 30, 9, 0), dec2, zone))
     }
 
     @Test
     fun previousYearYesterdayBelongsToPreviousYear() {
         val jan1 = at(2027, 1, 1, 8, 0)
-        assertEquals(TimeBucket.RecentThreeDays, timeBucket(at(2027, 1, 1, 0, 5), jan1, zone))
+        assertNull(timeBucket(at(2027, 1, 1, 0, 5), jan1, zone))
         assertEquals(TimeBucket.Year(2026), timeBucket(at(2026, 12, 31, 23, 0), jan1, zone))
     }
 
@@ -81,7 +81,7 @@ class TimeBucketTest {
         }
         assertEquals(
             listOf(
-                "近三天", "recent",
+                "recent",
                 "本月更早", "earlier-month",
                 "十月", "oct-late", "oct-early",
                 "一月", "january",
@@ -117,7 +117,7 @@ class TimeBucketTest {
         val session = session(mail)
         val firstNow = at(2026, 11, 18, 10, 0)
         val first = project(session, firstNow, zone = zone)
-        assertEquals(listOf("近三天"), first.list.entries.filterIsInstance<MailListEntry.TimeDivider>().map { it.bucket.label() })
+        assertTrue(first.list.entries.filterIsInstance<MailListEntry.TimeDivider>().isEmpty())
 
         val reused = project(
             session,

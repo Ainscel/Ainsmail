@@ -163,7 +163,7 @@ private fun scanRows(
     for (mail in visible) {
         val bucket = timeBucket(mail.timeMillis, now, zone)
         if (bucket != previousBucket) {
-            entries.add(MailListEntry.TimeDivider(bucket))
+            if (bucket != null) entries.add(MailListEntry.TimeDivider(bucket))
             previousBucket = bucket
         }
         val showBadge = showAccount && when (badgeStyle) {

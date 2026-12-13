@@ -853,3 +853,11 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **管道调度与 AI 服务互斥**：`MailClassificationPipeline` 修复方案 B 自动归纳临时失败永久卡死（退避重试并在联网/回前台复位）、优先插队仅在真实发射后出队且超窗失败自动重入退避重试、「全部」模式动态扩大扫描限额突破 40 封死角、同波并发传输失败仅计一次退避步进、新增 `Offline` 状态隐藏离线「分类中」以及 `runWithWorkersPaused` 供外部整理排空在途 worker；`TagPoolAiService` 合并为单把 `actionMutex` 并联动排空管道、半途遇 401/402/BadModel 透出 `haltReason`、传入 `lockedType`、`TOOL_MAX_TOKENS` 放宽至 1024；抽离 `MailClassificationWiring.kt`。
 - **投影、装配与设置页收口**：`MailboxProjection` 将分类窗口收集并入 `scanRows` 单遍扫描并在已降序时跳过 $O(N \log N)$ 排序；`MailAppPorts.kt` 承接根界面 Port 装配；`SecretsViewModel` 收口 `AiPreferences` 订阅，并发滑块改在 `onValueChangeFinished` 提交并 `remember` 复用 `NumberFormat`；`TagSettings` / `TagSettingsViewModel` 在 AI 工具运行期间禁用手动增删并展示半途中断原因。
 - 扩充 9 项回归单测覆盖上述全部缺陷；`:app:testDebugUnitTest`（176 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。
+
+## 2026-12-14 01:21
+
+调整邮件列表时间分栏，去掉「近三天」分组标题显示：
+
+- 移除 `TimeBucket.RecentThreeDays`，`timeBucket()` 对与今天同年同月且在今天/昨天/前天范围内的邮件返回 `null`；仅「本月更早」、同年其他月份与更早年份保留时间分栏。
+- `MailboxProjection.scanRows` 仅在分桶非空且发生变化时插入 `MailListEntry.TimeDivider`，近三天邮件直接顶格展示，无分栏线。
+- 同步更新 `TimeBucketTest` 与 `docs/tasks/DevelopTask.md`，`:app:testDebugUnitTest` 全部通过。
