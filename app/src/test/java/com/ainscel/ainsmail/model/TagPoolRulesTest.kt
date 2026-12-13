@@ -1,0 +1,227 @@
+package com.ainscel.ainsmail.model
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TagPoolRulesTest {
+    private fun day(n: Long): Long = 1_700_000_000_000L + n * TAG_DAY_MS
+
+    @Test
+    fun activeWordTurnsStaleAfter180DaysAndResurrectsOnReuse() {
+        val initial = TagCatalog(starterTagWords(day(0)))
+
+        val at179 = sweepTagCatalog(initial, day(179))
+        assertSame(initial, at179)
+        assertEquals(TagPool.Active, at179.find("AI")?.pool)
+
+        val at180 = sweepTagCatalog(initial, day(180))
+        assertEquals(TagPool.Stale, at180.find("AI")?.pool)
+        assertEquals(MailType.Important, at180.find("AI")?.type)
+
+        // 跨类型且小写复用：应沿用原词 "AI" 与原类型 Important，并回到活跃池。
+        val reused = recordTagUsage(
+            catalog = at180,
+            rawName = " ai ",
+            mailType = MailType.Promo,
+            eventTimeMillis = day(200),
+            nowMillis = day(200),
+        )
+        assertEquals("AI", reused.canonicalName)
+        val word = reused.catalog.find("AI")!!
+        assertEquals(TagPool.Active, word.pool)
+        assertEquals(MailType.Important, word.type)
+        assertEquals(day(200), word.lastUsedAt)
+        assertNull(reused.catalog.find("AI")?.avgIntervalMs)
+
+        // 重新开始 180 天滚动计时。
+        assertEquals(TagPool.Active, sweepTagCatalog(reused.catalog, day(379)).find("AI")?.pool)
+        assertEquals(TagPool.Stale, sweepTagCatalog(reused.catalog, day(380)).find("AI")?.pool)
+    }
+
+    @Test
+    fun pendingCountOneExpiresAfter45Days() {
+        val created = recordTagUsage(
+            catalog = TagCatalog(emptyList()),
+            rawName = "课程",
+            mailType = MailType.Important,
+            eventTimeMillis = day(0),
+            nowMillis = day(0),
+        )
+        assertEquals("课程", created.canonicalName)
+        val word = created.catalog.find("课程")!!
+        assertEquals(TagPool.Pending, word.pool)
+        assertEquals(1, word.pendingCount)
+        assertNull(word.avgIntervalMs)
+
+        assertNotNull(sweepTagCatalog(created.catalog, day(44)).find("课程"))
+        assertNull(sweepTagCatalog(created.catalog, day(45)).find("课程"))
+    }
+
+    @Test
+    fun pendingDecayFollowsPrdExampleAndResets45DayWindowAtCountOne() {
+        // 第 0 天第 1 次出现。
+        var catalog = recordTagUsage(
+            TagCatalog(emptyList()),
+            "课程",
+            MailType.Important,
+            eventTimeMillis = day(0),
+            nowMillis = day(0),
+        ).catalog
+        // 第 10 天第 2 次出现：次数 2，平均间隔 10 天，静默阈值 15 天。
+        catalog = recordTagUsage(
+            catalog,
+            "课程",
+            MailType.Important,
+            eventTimeMillis = day(10),
+            nowMillis = day(10),
+        ).catalog
+        val afterSecond = catalog.find("课程")!!
+        assertEquals(2, afterSecond.pendingCount)
+        assertEquals(10L * TAG_DAY_MS, afterSecond.avgIntervalMs)
+        assertEquals(15L * TAG_DAY_MS, pendingDecayThresholdMs(afterSecond.avgIntervalMs))
+
+        // 第 24 天（沉默 14 天）仍为 2。
+        assertEquals(2, sweepTagCatalog(catalog, day(24)).find("课程")?.pendingCount)
+
+        // 第 25 天（沉默 15 天）衰减回 1，并把上次触发时间重置为第 25 天。
+        val decayed = sweepTagCatalog(catalog, day(25))
+        val decayedWord = decayed.find("课程")!!
+        assertEquals(1, decayedWord.pendingCount)
+        assertEquals(day(25), decayedWord.lastUsedAt)
+        assertNull(decayedWord.avgIntervalMs)
+
+        // 从第 25 天重新计算 45 天：第 69 天仍在，第 70 天删除。
+        assertNotNull(sweepTagCatalog(decayed, day(69)).find("课程"))
+        assertNull(sweepTagCatalog(decayed, day(70)).find("课程"))
+    }
+
+    @Test
+    fun pendingPromotesToActiveOnFourthEffectiveTrigger() {
+        var catalog = TagCatalog(emptyList())
+        val triggerDays = listOf(0L, 5L, 15L, 20L)
+        for ((index, d) in triggerDays.withIndex()) {
+            catalog = recordTagUsage(
+                catalog = catalog,
+                rawName = "账单",
+                mailType = MailType.Notice,
+                eventTimeMillis = day(d),
+                nowMillis = day(d),
+            ).catalog
+            val word = catalog.find("账单")!!
+            if (index < 3) {
+                assertEquals(TagPool.Pending, word.pool)
+                assertEquals(index + 1, word.pendingCount)
+            } else {
+                assertEquals(TagPool.Active, word.pool)
+                assertEquals(MailType.Notice, word.type)
+                assertEquals(0, word.pendingCount)
+                assertNull(word.avgIntervalMs)
+                assertEquals(day(20), word.lastUsedAt)
+            }
+        }
+    }
+
+    @Test
+    fun pendingDebouncesWithin24HoursAndProtectsOutOfOrderHistory() {
+        var catalog = recordTagUsage(
+            TagCatalog(emptyList()),
+            "周报",
+            MailType.Promo,
+            eventTimeMillis = day(20),
+            nowMillis = day(20),
+        ).catalog
+
+        // 同一天内 6 小时后再出现：去抖，不加次。
+        catalog = recordTagUsage(
+            catalog,
+            "周报",
+            MailType.Promo,
+            eventTimeMillis = day(20) + 6L * 3_600_000L,
+            nowMillis = day(20) + 6L * 3_600_000L,
+        ).catalog
+        assertEquals(1, catalog.find("周报")?.pendingCount)
+
+        // 历史邮件乱序到达（10 天前）：计次加 1，但不产生负间隔，lastUsedAt 保留最新时间。
+        catalog = recordTagUsage(
+            catalog,
+            "周报",
+            MailType.Promo,
+            eventTimeMillis = day(10),
+            nowMillis = day(20),
+        ).catalog
+        val afterOutOfOrder = catalog.find("周报")!!
+        assertEquals(2, afterOutOfOrder.pendingCount)
+        assertEquals(day(20), afterOutOfOrder.lastUsedAt)
+        assertNull(afterOutOfOrder.avgIntervalMs)
+        // 即使没有平均间隔，静默阈值也至少 7 天。
+        assertEquals(7L * TAG_DAY_MS, pendingDecayThresholdMs(afterOutOfOrder.avgIntervalMs))
+
+        // 1 天后再来一封：平均间隔 1 天，但静默阈值被 7 天下限兜住。
+        catalog = recordTagUsage(
+            catalog,
+            "周报",
+            MailType.Promo,
+            eventTimeMillis = day(21),
+            nowMillis = day(21),
+        ).catalog
+        val afterShortGap = catalog.find("周报")!!
+        assertEquals(3, afterShortGap.pendingCount)
+        assertEquals(1L * TAG_DAY_MS, afterShortGap.avgIntervalMs)
+        assertEquals(7L * TAG_DAY_MS, pendingDecayThresholdMs(afterShortGap.avgIntervalMs))
+        assertEquals(3, sweepTagCatalog(catalog, day(27)).find("周报")?.pendingCount)
+        assertEquals(2, sweepTagCatalog(catalog, day(28)).find("周报")?.pendingCount)
+    }
+
+    @Test
+    fun pendingCountThreeOnlyDropsOneStepPerSilencePeriod() {
+        var catalog = TagCatalog(emptyList())
+        catalog = recordTagUsage(catalog, "旅行", MailType.Important, day(0), day(0)).catalog
+        catalog = recordTagUsage(catalog, "旅行", MailType.Important, day(10), day(10)).catalog
+        catalog = recordTagUsage(catalog, "旅行", MailType.Important, day(20), day(20)).catalog
+        assertEquals(3, catalog.find("旅行")?.pendingCount)
+
+        // 即使一次跳过 100 天，单次检查也只扣 1 次并把 lastUsedAt 重置到当前时刻，不直接归零。
+        val swept = sweepTagCatalog(catalog, day(120))
+        val word = swept.find("旅行")!!
+        assertEquals(2, word.pendingCount)
+        assertEquals(day(120), word.lastUsedAt)
+        assertEquals(10L * TAG_DAY_MS, word.avgIntervalMs)
+    }
+
+    @Test
+    fun manualAddAndRemoveFollowPoolBoundaries() {
+        val base = TagCatalog(starterTagWords(day(0)))
+
+        assertEquals(
+            ManualTagAddOutcome.Blank,
+            addManualTag(base, "   ", MailType.Important, TagPool.Active, day(1)),
+        )
+        assertEquals(
+            ManualTagAddOutcome.StaleDisallowed,
+            addManualTag(base, "旧词", MailType.Important, TagPool.Stale, day(1)),
+        )
+
+        val dup = addManualTag(base, "ai", MailType.Promo, TagPool.Pending, day(1))
+        assertTrue(dup is ManualTagAddOutcome.Duplicate)
+        assertEquals("AI", (dup as ManualTagAddOutcome.Duplicate).existing.name)
+
+        val addedPending = addManualTag(base, " 报销 ", MailType.Notice, TagPool.Pending, day(2))
+        assertTrue(addedPending is ManualTagAddOutcome.Added)
+        val afterAdd = (addedPending as ManualTagAddOutcome.Added).catalog
+        val word = afterAdd.find("报销")!!
+        assertEquals(TagPool.Pending, word.pool)
+        assertEquals(1, word.pendingCount)
+        assertEquals(day(2), word.lastUsedAt)
+
+        // 陈旧词也允许手动删除。
+        val staleCatalog = sweepTagCatalog(afterAdd, day(200))
+        assertEquals(TagPool.Stale, staleCatalog.find("AI")?.pool)
+        val removed = removeManualTag(staleCatalog, "ai")
+        assertEquals("AI", removed.removed?.name)
+        assertNull(removed.catalog.find("AI"))
+    }
+}

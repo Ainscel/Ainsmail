@@ -30,12 +30,12 @@ interface MailDao {
             id, accountId, remoteFolder, uid, uidValidity,
             fromName, fromAddress, toCsv, ccCsv, subject, timeMillis,
             unread, hasAttachment, archived, locallyDeleted, typeName, tagNamesCsv,
-            messageId, seenPending
+            messageId, seenPending, classificationState
         ) VALUES (
             :id, :accountId, :remoteFolder, :uid, :uidValidity,
             :fromName, :fromAddress, :toCsv, :ccCsv, :subject, :timeMillis,
             :unread, :hasAttachment, :archived, :locallyDeleted, :typeName, :tagNamesCsv,
-            :messageId, :seenPending
+            :messageId, :seenPending, :classificationState
         )
         ON CONFLICT(id) DO UPDATE SET
             accountId = excluded.accountId,
@@ -52,7 +52,7 @@ interface MailDao {
             messageId = excluded.messageId
         """,
     )
-    /** 只更新信封。正文路径、处理时间和预览留在原行，同步不能把已洗好的结果清掉。 */
+    /** 只更新信封。正文路径、处理时间、预览、分类与标签留在原行，同步不能把本地结果清掉。 */
     suspend fun upsertEnvelope(
         id: String,
         accountId: String,
@@ -73,6 +73,7 @@ interface MailDao {
         tagNamesCsv: String,
         messageId: String,
         seenPending: Boolean,
+        classificationState: Int,
     )
 
     @Transaction
@@ -98,6 +99,7 @@ interface MailDao {
                 tagNamesCsv = row.tagNamesCsv,
                 messageId = row.messageId,
                 seenPending = row.seenPending,
+                classificationState = row.classificationState,
             )
         }
     }
@@ -242,5 +244,88 @@ interface MailDao {
     suspend fun deleteAccounts(accountIds: List<String>) {
         deleteHeaders(accountIds)
         deleteCursors(accountIds)
+    }
+
+    @Query("SELECT * FROM mail_headers WHERE id IN (:ids)")
+    suspend fun findHeaders(ids: List<String>): List<MailHeaderEntity>
+
+    @Query(
+        """
+        UPDATE mail_headers
+        SET typeName = :typeName, classificationState = :classificationState
+        WHERE id IN (:ids)
+        """,
+    )
+    suspend fun updateMailTypes(ids: List<String>, typeName: String, classificationState: Int)
+
+    @Query("UPDATE mail_headers SET tagNamesCsv = :tagNamesCsv WHERE id = :id")
+    suspend fun updateMailTags(id: String, tagNamesCsv: String)
+
+    @Query("SELECT * FROM mail_headers WHERE tagNamesCsv != ''")
+    suspend fun taggedHeaders(): List<MailHeaderEntity>
+
+    @Query("SELECT * FROM tag_words ORDER BY rowid ASC")
+    fun observeTagWords(): Flow<List<TagWordEntity>>
+
+    @Query("SELECT * FROM tag_words ORDER BY rowid ASC")
+    suspend fun allTagWords(): List<TagWordEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTagWord(word: TagWordEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTagWords(words: List<TagWordEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertTagWordsIgnore(words: List<TagWordEntity>)
+
+    @Query("DELETE FROM tag_words WHERE normalizedName = :normalizedName")
+    suspend fun deleteTagWord(normalizedName: String)
+
+    @Query("DELETE FROM tag_words WHERE normalizedName IN (:normalizedNames)")
+    suspend fun deleteTagWords(normalizedNames: List<String>)
+
+    @Query("SELECT value FROM app_meta WHERE key = :key LIMIT 1")
+    suspend fun metaValue(key: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putMeta(meta: AppMetaEntity)
+
+    @Transaction
+    suspend fun seedStarterTagsIfNeeded(metaKey: String, starter: List<TagWordEntity>) {
+        if (metaValue(metaKey) != null) return
+        if (starter.isNotEmpty()) insertTagWordsIgnore(starter)
+        putMeta(AppMetaEntity(metaKey, "1"))
+    }
+
+    @Transaction
+    suspend fun applyTagCatalogDiff(
+        upserts: List<TagWordEntity>,
+        deletes: List<String>,
+    ) {
+        if (deletes.isNotEmpty()) deleteTagWords(deletes)
+        if (upserts.isNotEmpty()) upsertTagWords(upserts)
+    }
+
+    @Transaction
+    suspend fun commitManualTagUsage(
+        tagWord: TagWordEntity?,
+        mailTagUpdates: List<Pair<String, String>>,
+    ) {
+        if (tagWord != null) upsertTagWord(tagWord)
+        for ((id, csv) in mailTagUpdates) {
+            updateMailTags(id, csv)
+        }
+    }
+
+    @Transaction
+    suspend fun deleteTagAndStripFromMails(
+        normalizedName: String,
+        mailTagUpdates: List<Pair<String, String>>,
+    ) {
+        deleteTagWord(normalizedName)
+        for ((id, csv) in mailTagUpdates) {
+            updateMailTags(id, csv)
+        }
     }
 }

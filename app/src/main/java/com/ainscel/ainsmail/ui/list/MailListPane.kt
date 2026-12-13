@@ -136,12 +136,19 @@ fun MailListPane(
         showType = typeDialog,
         showTag = tagDialog,
         draftTag = draftTag,
+        tagGroups = list.tagGroups,
         onDraftTag = { draftTag = it },
         onDismissType = { typeDialog = false },
         onDismissTag = { tagDialog = false },
         onPickType = {
             actions.onIntent(MailboxIntent.SetType(it))
             typeDialog = false
+        },
+        onPickExistingTag = { picked ->
+            if (actions.onIntent(MailboxIntent.AddTag(picked)) == AddTagResult.Added) {
+                draftTag = ""
+                tagDialog = false
+            }
         },
         onConfirmTag = {
             if (actions.onIntent(MailboxIntent.AddTag(draftTag)) == AddTagResult.Added) {

@@ -12,6 +12,7 @@ import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.model.AccountBadgeStyle
 import com.ainscel.ainsmail.model.Mail
+import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.TagCatalog
@@ -59,13 +60,17 @@ data class InitialSyncResult(
 class MailboxViewModel(
     private val sampleAccounts: List<Account>,
     private val sampleMails: List<Mail>,
-    catalog: TagCatalog,
+    private val sampleCatalog: TagCatalog,
     private val book: AccountBook,
     private val observeMails: () -> Flow<List<Mail>>,
+    private val observeCatalog: () -> Flow<TagCatalog>,
+    private val initTagCatalog: suspend () -> Unit,
     private val syncAccounts: suspend (List<String>) -> InitialSyncResult,
     private val watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit, () -> Unit) -> Unit,
     private val pushSeen: suspend (List<String>) -> Unit,
     private val persistMails: suspend (List<Mail>) -> Unit,
+    private val persistMailTypes: suspend (List<String>, MailType) -> Unit,
+    private val persistManualTag: suspend (List<String>, String) -> Unit,
     private val forgetAccounts: suspend (List<String>) -> Unit,
     private val clearStoredMail: suspend () -> Unit,
     private val bodyWash: BodyWash,
@@ -74,7 +79,7 @@ class MailboxViewModel(
 ) : ViewModel() {
     private var showingSamples = true
     private var syncedAccountIds: Set<String> = emptySet()
-    /** 已写库、库快照还没跟上的三个本机标记。 */
+    /** 已写库、库快照还没跟上的局部本机改动。 */
     private val pendingLocal = LinkedHashMap<String, LocalFlags>()
     /** 清库还没结束时，不要另开一轮首拉。 */
     private var forgetting = false
@@ -87,7 +92,7 @@ class MailboxViewModel(
     private var session = MailboxSession(
         accounts = sampleAccounts,
         mails = sampleMails,
-        catalog = catalog,
+        catalog = sampleCatalog,
     )
     private val initialNow = System.currentTimeMillis()
     /** 行上的时间文字按这一分钟生成。同一分钟里内容没变就不再格式化。 */
@@ -103,6 +108,7 @@ class MailboxViewModel(
         weekDate = weekDateStyle,
     )
     private var observeJob: Job? = null
+    private var catalogJob: Job? = null
     private var watchJob: Job? = null
     private var watchGeneration = 0
     /** 上一轮保活退出并关掉连接之后，下一轮才开始。 */
@@ -110,6 +116,12 @@ class MailboxViewModel(
 
     init {
         bodyWash.attach(viewModelScope)
+        viewModelScope.launch(io) {
+            runCatching { initTagCatalog() }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Log.w("AinsmailSync", "init_tags ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
         viewModelScope.launch {
             display.accountBadge.collect { style ->
                 if (style == badgeStyle) return@collect
@@ -157,12 +169,18 @@ class MailboxViewModel(
     private var contentEpoch by mutableIntStateOf(0)
 
     fun onIntent(intent: MailboxIntent): AddTagResult? {
-        val outcome = reduce(session, intent, System.nanoTime())
+        val now = System.currentTimeMillis()
+        val outcome = reduce(session, intent, System.nanoTime(), now)
         val previous = session
         session = outcome.session
         if (session != previous) {
             publish(previous)
-            if (intent.writesLocalMail()) persistLocal(previous, session)
+            when {
+                intent.writesLocalMail() -> persistLocal(previous, session)
+                intent is MailboxIntent.SetType -> persistTypeChange(previous, session, intent.type)
+                intent is MailboxIntent.AddTag && outcome.tagResult == AddTagResult.Added ->
+                    persistTagAddition(previous, session, intent.name)
+            }
         }
         return outcome.tagResult
     }
@@ -255,7 +273,7 @@ class MailboxViewModel(
                 heldSnapshot = null
                 pendingLocal.clear()
                 stopRealMailPipeline()
-                    onIntent(MailboxIntent.RestoreSamples(sampleAccounts, sampleMails))
+                    onIntent(MailboxIntent.RestoreSamples(sampleAccounts, sampleMails, sampleCatalog))
                 }
             }
             showingSamples -> {
@@ -311,6 +329,14 @@ class MailboxViewModel(
                 }
             }
         }
+        if (catalogJob == null) {
+            catalogJob = viewModelScope.launch {
+                observeCatalog().collectLatest { catalog ->
+                    if (showingSamples) return@collectLatest
+                    onIntent(MailboxIntent.ReplaceCatalog(catalog))
+                }
+            }
+        }
         if (foreground) resumeBody()
         restartWatch()
     }
@@ -318,6 +344,8 @@ class MailboxViewModel(
     private fun stopRealMailPipeline() {
         observeJob?.cancel()
         observeJob = null
+        catalogJob?.cancel()
+        catalogJob = null
         watchJob?.cancel()
         watchJob = null
         bodyWash.stop()
@@ -411,7 +439,7 @@ class MailboxViewModel(
             if (previousById[mail.id] != mail) changed.add(mail)
         }
         if (changed.isEmpty()) return
-        for (mail in changed) pendingLocal[mail.id] = mail.localFlags()
+        for (mail in changed) recordPending(mail.id, mail.localFlags())
         val readAccounts = ArrayList<String>()
         for (mail in changed) {
             val prior = previousById[mail.id] ?: continue
@@ -427,6 +455,57 @@ class MailboxViewModel(
                 Log.w("AinsmailSync", "persist_local ${error.javaClass.simpleName}: ${error.message}")
             }
         }
+    }
+
+    private fun persistTypeChange(previous: MailboxSession, next: MailboxSession, type: MailType) {
+        if (showingSamples) return
+        val previousById = HashMap<String, Mail>(previous.mails.size)
+        for (mail in previous.mails) previousById.putIfAbsent(mail.id, mail)
+        val changedIds = ArrayList<String>()
+        for (mail in next.mails) {
+            if (previousById[mail.id]?.type != mail.type) {
+                changedIds.add(mail.id)
+                recordPending(mail.id, LocalFlags(type = mail.type, hasTypeOverride = true))
+            }
+        }
+        if (changedIds.isEmpty()) return
+        viewModelScope.launch(io) {
+            try {
+                persistMailTypes(changedIds, type)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailSync", "persist_type ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
+    }
+
+    private fun persistTagAddition(previous: MailboxSession, next: MailboxSession, rawName: String) {
+        if (showingSamples) return
+        val previousById = HashMap<String, Mail>(previous.mails.size)
+        for (mail in previous.mails) previousById.putIfAbsent(mail.id, mail)
+        val changedIds = ArrayList<String>()
+        for (mail in next.mails) {
+            if (previousById[mail.id]?.tagNames != mail.tagNames) {
+                changedIds.add(mail.id)
+                recordPending(mail.id, LocalFlags(tagNames = mail.tagNames))
+            }
+        }
+        if (changedIds.isEmpty()) return
+        viewModelScope.launch(io) {
+            try {
+                persistManualTag(changedIds, rawName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailSync", "persist_tag ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
+    }
+
+    private fun recordPending(id: String, update: LocalFlags) {
+        val existing = pendingLocal[id]
+        pendingLocal[id] = if (existing == null) update else existing.mergedWith(update)
     }
 
     private fun publish(previous: MailboxSession, restyleRows: Boolean = false) {
@@ -460,10 +539,14 @@ class MailboxViewModel(
             catalog: TagCatalog,
             book: AccountBook,
             observeMails: () -> Flow<List<Mail>>,
+            observeCatalog: () -> Flow<TagCatalog>,
+            initTagCatalog: suspend () -> Unit,
             syncAccounts: suspend (List<String>) -> InitialSyncResult,
             watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit, () -> Unit) -> Unit,
             pushSeen: suspend (List<String>) -> Unit,
             persistMails: suspend (List<Mail>) -> Unit,
+            persistMailTypes: suspend (List<String>, MailType) -> Unit,
+            persistManualTag: suspend (List<String>, String) -> Unit,
             forgetAccounts: suspend (List<String>) -> Unit,
             clearStoredMail: suspend () -> Unit,
             bodyWash: BodyWash,
@@ -479,10 +562,14 @@ class MailboxViewModel(
                         catalog,
                         book,
                         observeMails,
+                        observeCatalog,
+                        initTagCatalog,
                         syncAccounts,
                         watchScope,
                         pushSeen,
                         persistMails,
+                        persistMailTypes,
+                        persistManualTag,
                         forgetAccounts,
                         clearStoredMail,
                         bodyWash,

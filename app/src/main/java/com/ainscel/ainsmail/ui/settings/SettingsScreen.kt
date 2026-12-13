@@ -44,6 +44,7 @@ fun SettingsSectionPane(
     book: AccountBook,
     secrets: SecretStore,
     display: DisplayPreferences,
+    tagPort: TagSettingsPort,
     accounts: List<Account>,
     reauthAccountIds: Set<String>,
     onRelogin: (Account) -> Unit,
@@ -94,6 +95,19 @@ fun SettingsSectionPane(
                 onWeekDate = display::setWeekDateStyle,
                 remoteImages = remoteImages,
                 onRemoteImages = display::setRemoteImageStyle,
+                title = title,
+                onBack = onBack,
+                modifier = modifier,
+            )
+        }
+        SettingsSection.Tags -> {
+            val model = viewModel<TagSettingsViewModel>(factory = TagSettingsViewModel.factory(tagPort))
+            TagSettings(
+                state = model.state,
+                onSelectType = model::selectType,
+                onAddWord = model::addWord,
+                onDeleteWord = model::deleteWord,
+                claimNotice = model::claimNoticeTick,
                 title = title,
                 onBack = onBack,
                 modifier = modifier,

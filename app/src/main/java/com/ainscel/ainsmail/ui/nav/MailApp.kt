@@ -55,6 +55,7 @@ import com.ainscel.ainsmail.ui.mailbox.InitialSyncResult
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
 import com.ainscel.ainsmail.ui.mailbox.MailboxSyncHint
 import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
+import com.ainscel.ainsmail.ui.settings.TagSettingsPort
 import com.ainscel.ainsmail.ui.shell.AccountOverlay
 import com.ainscel.ainsmail.ui.shell.OverlayController
 import com.ainscel.ainsmail.ui.shell.isWideWindow
@@ -84,6 +85,14 @@ fun MailApp(
             stop = pipeline::stop,
         )
     }
+    val tagPort = remember(mailStore) {
+        TagSettingsPort(
+            observeCatalog = mailStore::observeTagCatalog,
+            ensureSeeded = { mailStore.ensureTagCatalogSeededAndSweep() },
+            addWord = { raw, type, pool -> mailStore.addManualTagWord(raw, type, pool) },
+            deleteWord = mailStore::deleteManualTagWord,
+        )
+    }
     val mailboxFactory = remember(graph, bodyWash) {
         MailboxViewModel.factory(
             accounts = SampleAccounts,
@@ -91,6 +100,8 @@ fun MailApp(
             catalog = sampleCatalog(),
             book = book,
             observeMails = mailStore::observeMails,
+            observeCatalog = mailStore::observeTagCatalog,
+            initTagCatalog = { mailStore.ensureTagCatalogSeededAndSweep() },
             syncAccounts = { ids -> initialSync(mailStore, firstSync, ids) },
             watchScope = { ids, section, onHint, onInitialPullDone ->
                 liveSync.watch(
@@ -102,6 +113,8 @@ fun MailApp(
             },
             pushSeen = liveSync::pushSeen,
             persistMails = mailStore::persistLocalMails,
+            persistMailTypes = mailStore::setMailTypes,
+            persistManualTag = { ids, raw -> mailStore.applyManualTag(ids, raw) },
             forgetAccounts = firstSync::forgetAccounts,
             clearStoredMail = mailStore::clearMailCache,
             bodyWash = bodyWash,
@@ -203,6 +216,7 @@ fun MailApp(
                     book = book,
                     secrets = secrets,
                     display = display,
+                    tagPort = tagPort,
                     onRelogin = { account ->
                         when (account.provider) {
                             Provider.Gmail -> login.startGmail(account.address)

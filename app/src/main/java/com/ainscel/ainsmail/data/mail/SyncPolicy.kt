@@ -57,7 +57,7 @@ fun normalizeMessageId(raw: String?): String {
 fun preservationFallback(fromAddress: String, subject: String, timeMillis: Long): String =
     fromAddress.trim().lowercase() + "\u001f" + subject.trim() + "\u001f" + timeMillis
 
-/** UID 失效前从库里抄出来的本机标记。 */
+/** UID 失效前从库里抄出来的本机标记（含归档、已读、分类与标签）。 */
 data class PreservedLocal(
     val messageId: String,
     val fallbackKey: String,
@@ -66,6 +66,9 @@ data class PreservedLocal(
     val archived: Boolean,
     val locallyDeleted: Boolean,
     val seenPending: Boolean,
+    val typeName: String?,
+    val tagNamesCsv: String,
+    val classificationState: Int,
     val row: MailHeaderEntity,
 )
 
@@ -82,6 +85,9 @@ fun MailHeaderEntity.toPreserved(): PreservedLocal = PreservedLocal(
     archived = archived,
     locallyDeleted = locallyDeleted,
     seenPending = seenPending,
+    typeName = typeName,
+    tagNamesCsv = tagNamesCsv,
+    classificationState = classificationState,
     row = this,
 )
 
@@ -117,6 +123,9 @@ fun reapplyPreserved(
                 archived = match.archived,
                 locallyDeleted = match.locallyDeleted,
                 seenPending = match.seenPending,
+                typeName = match.typeName,
+                tagNamesCsv = match.tagNamesCsv,
+                classificationState = match.classificationState,
             )
         }
     }

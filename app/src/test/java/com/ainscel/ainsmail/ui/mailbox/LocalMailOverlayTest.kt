@@ -5,19 +5,28 @@ import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.RemoteFolder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LocalMailOverlayTest {
     @Test
-    fun pendingFlagsDoNotCoverEnvelope() {
+    fun pendingFlagsDoNotCoverEnvelopeOrDatabaseClassification() {
         val pending = linkedMapOf(
             "a" to LocalFlags(unread = false, archived = true, locallyDeleted = true),
         )
         val merged = mergeSnapshot(
             pending,
-            listOf(mail(id = "a", unread = true, subject = "新主题")),
+            listOf(
+                mail(
+                    id = "a",
+                    unread = true,
+                    subject = "新主题",
+                    type = MailType.Important,
+                    tagNames = listOf("AI"),
+                ),
+            ),
             emptyList(),
         )
         val row = merged.single()
@@ -25,11 +34,14 @@ class LocalMailOverlayTest {
         assertTrue(row.archived)
         assertTrue(row.locallyDeleted)
         assertEquals("新主题", row.subject)
+        // 未改类型与标签时，数据库里的分类与标签不被旧标记覆盖。
+        assertEquals(MailType.Important, row.type)
+        assertEquals(listOf("AI"), row.tagNames)
         assertEquals(setOf("a"), pending.keys)
     }
 
     @Test
-    fun sessionFieldsSurviveSnapshot() {
+    fun databaseTypeAndTagsOverrideOldSessionFields() {
         val previous = listOf(
             mail(
                 id = "a",
@@ -42,15 +54,57 @@ class LocalMailOverlayTest {
         )
         val merged = mergeSnapshot(
             linkedMapOf(),
-            listOf(mail(id = "a", subject = "新主题")),
+            listOf(
+                mail(
+                    id = "a",
+                    subject = "新主题",
+                    type = MailType.Important,
+                    tagNames = listOf("AI"),
+                ),
+            ),
             previous,
         )
         val row = merged.single()
         assertEquals("新主题", row.subject)
-        assertEquals(MailType.Notice, row.type)
-        assertEquals(listOf("课程"), row.tagNames)
+        assertEquals(MailType.Important, row.type)
+        assertEquals(listOf("AI"), row.tagNames)
         assertEquals("预览", row.preview)
         assertEquals("正文", row.body)
+    }
+
+    @Test
+    fun deletedTagInDatabaseIsNotRestoredFromPreviousSession() {
+        val previous = listOf(mail(id = "a", type = MailType.Important, tagNames = listOf("AI", "同事")))
+        val merged = mergeSnapshot(
+            linkedMapOf(),
+            listOf(mail(id = "a", type = MailType.Important, tagNames = listOf("同事"))),
+            previous,
+        )
+        assertEquals(listOf("同事"), merged.single().tagNames)
+    }
+
+    @Test
+    fun pendingTypeAndTagOverridesHoldUntilDatabaseCatchesUp() {
+        val pending = linkedMapOf(
+            "a" to LocalFlags(type = MailType.Notice, hasTypeOverride = true, tagNames = listOf("账单")),
+        )
+        val waiting = mergeSnapshot(
+            pending,
+            listOf(mail(id = "a", type = null, tagNames = emptyList())),
+            emptyList(),
+        )
+        assertEquals(MailType.Notice, waiting.single().type)
+        assertEquals(listOf("账单"), waiting.single().tagNames)
+        assertTrue("a" in pending)
+
+        val caughtUp = mergeSnapshot(
+            pending,
+            listOf(mail(id = "a", type = MailType.Notice, tagNames = listOf("账单"))),
+            waiting,
+        )
+        assertEquals(MailType.Notice, caughtUp.single().type)
+        assertEquals(listOf("账单"), caughtUp.single().tagNames)
+        assertTrue(pending.isEmpty())
     }
 
     @Test
@@ -58,33 +112,13 @@ class LocalMailOverlayTest {
         val previous = listOf(mail(id = "a", preview = "旧预览", type = MailType.Notice))
         val merged = mergeSnapshot(
             linkedMapOf(),
-            listOf(mail(id = "a", preview = "库里的预览", bodyReady = true)),
+            listOf(mail(id = "a", preview = "库里的预览", type = null, bodyReady = true)),
             previous,
         )
         val row = merged.single()
         assertEquals("库里的预览", row.preview)
-        assertEquals(MailType.Notice, row.type)
+        assertNull(row.type)
         assertTrue(row.bodyReady)
-    }
-
-    @Test
-    fun dropsPendingOnceDatabaseCatchesUpAndKeepsSessionFields() {
-        val pending = linkedMapOf(
-            "a" to LocalFlags(unread = false, archived = false, locallyDeleted = false),
-        )
-        val previous = listOf(
-            mail(id = "a", unread = false, type = MailType.Verify, tagNames = listOf("登录")),
-        )
-        val merged = mergeSnapshot(
-            pending,
-            listOf(mail(id = "a", unread = false, subject = "新主题")),
-            previous,
-        )
-        val row = merged.single()
-        assertEquals("新主题", row.subject)
-        assertEquals(MailType.Verify, row.type)
-        assertEquals(listOf("登录"), row.tagNames)
-        assertTrue(pending.isEmpty())
     }
 
     @Test
@@ -111,7 +145,7 @@ class LocalMailOverlayTest {
     }
 
     @Test
-    fun typeAndTagEditsAreNotLocalWrites() {
+    fun localWriteClassificationStaysExplicit() {
         assertFalse(MailboxIntent.SetType(MailType.Notice).writesLocalMail())
         assertFalse(MailboxIntent.AddTag("课程").writesLocalMail())
         assertTrue(MailboxIntent.DeleteMail("a").writesLocalMail())

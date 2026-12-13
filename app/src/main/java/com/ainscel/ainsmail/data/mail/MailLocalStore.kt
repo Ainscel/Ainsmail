@@ -2,7 +2,18 @@ package com.ainscel.ainsmail.data.mail
 
 import android.content.Context
 import android.util.Log
+import com.ainscel.ainsmail.model.MAIL_TAG_LIMIT
 import com.ainscel.ainsmail.model.Mail
+import com.ainscel.ainsmail.model.MailType
+import com.ainscel.ainsmail.model.ManualTagAddOutcome
+import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagPool
+import com.ainscel.ainsmail.model.TagWord
+import com.ainscel.ainsmail.model.addManualTag
+import com.ainscel.ainsmail.model.normalizeTagKey
+import com.ainscel.ainsmail.model.recordTagUsage
+import com.ainscel.ainsmail.model.starterTagWords
+import com.ainscel.ainsmail.model.sweepTagCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
@@ -40,6 +51,152 @@ class MailLocalStore(
                 mails
             }
             .flowOn(io)
+
+    fun observeTagCatalog(): Flow<TagCatalog> =
+        dao.observeTagWords()
+            .map { rows -> TagCatalog(rows.mapNotNull { it.toTagWord() }) }
+            .flowOn(io)
+
+    /** 首次安装预置重点活跃池起点词（只写一次，用户删光后不会复活），并执行一次衰减检查。 */
+    suspend fun ensureTagCatalogSeededAndSweep(nowMillis: Long = System.currentTimeMillis()) =
+        writes.withLock {
+            withContext(io) {
+                val starter = starterTagWords(nowMillis).map { it.toEntity() }
+                dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starter)
+                sweepUnlocked(nowMillis)
+            }
+        }
+
+    /** 检查活跃转陈旧、待定过期与衰减。没有任何词变化时不写库。 */
+    suspend fun sweepTagCatalog(nowMillis: Long = System.currentTimeMillis()) = writes.withLock {
+        withContext(io) {
+            sweepUnlocked(nowMillis)
+        }
+    }
+
+    /** 手动更改邮件分类并记为手动定类，后续不再请求 DeepSeek。 */
+    suspend fun setMailTypes(mailIds: List<String>, type: MailType) {
+        if (mailIds.isEmpty()) return
+        writes.withLock {
+            withContext(io) {
+                dao.updateMailTypes(mailIds, type.name, CLASSIFICATION_MANUAL)
+            }
+        }
+    }
+
+    /**
+     * 手动给一批邮件打标签：按 10.4 规则刷新词池（已有词沿用原池与原大小写，新词进待定池），
+     * 并原子写回邮件标签列。
+     */
+    suspend fun applyManualTag(
+        mailIds: List<String>,
+        rawName: String,
+        nowMillis: Long = System.currentTimeMillis(),
+    ) {
+        val trimmed = rawName.trim()
+        if (mailIds.isEmpty() || trimmed.isEmpty()) return
+        writes.withLock {
+            withContext(io) {
+                val targets = dao.findHeaders(mailIds)
+                if (targets.isEmpty()) return@withContext
+                val types = targets.mapNotNull { row ->
+                    row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
+                }
+                if (types.size != targets.size) return@withContext
+                val catalog = loadCatalogUnlocked()
+                val existing = catalog.find(trimmed)
+                val poolType = existing?.type ?: types.toSet().singleOrNull() ?: return@withContext
+                val canonical = existing?.name ?: trimmed
+                val key = normalizeTagKey(canonical)
+
+                val updates = ArrayList<Pair<String, String>>(targets.size)
+                for (row in targets) {
+                    val current = decodeTagNames(row.tagNamesCsv)
+                    if (current.any { normalizeTagKey(it) == key }) continue
+                    if (current.size >= MAIL_TAG_LIMIT) return@withContext
+                    updates.add(row.id to encodeTagNames(current + canonical))
+                }
+                if (updates.isEmpty()) return@withContext
+
+                val usage = recordTagUsage(
+                    catalog = catalog,
+                    rawName = canonical,
+                    mailType = poolType,
+                    eventTimeMillis = nowMillis,
+                    nowMillis = nowMillis,
+                )
+                val updatedWord = usage.catalog.find(canonical)?.toEntity()
+                dao.commitManualTagUsage(updatedWord, updates)
+            }
+        }
+    }
+
+    /** 设置里手动向活跃池或待定池新增词。 */
+    suspend fun addManualTagWord(
+        rawName: String,
+        type: MailType,
+        pool: TagPool,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): ManualTagAddOutcome = writes.withLock {
+        withContext(io) {
+            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            val catalog = loadCatalogUnlocked()
+            val outcome = addManualTag(catalog, rawName, type, pool, nowMillis)
+            if (outcome is ManualTagAddOutcome.Added) {
+                dao.upsertTagWord(outcome.word.toEntity())
+            }
+            outcome
+        }
+    }
+
+    /** 设置里手动删除词（活跃/待定/陈旧均可），并级联从所有邮件上移除该标签。 */
+    suspend fun deleteManualTagWord(name: String): Boolean {
+        val key = normalizeTagKey(name)
+        if (key.isEmpty()) return false
+        return writes.withLock {
+            withContext(io) {
+                val updates = ArrayList<Pair<String, String>>()
+                for (row in dao.taggedHeaders()) {
+                    val current = decodeTagNames(row.tagNamesCsv)
+                    val filtered = current.filterNot { normalizeTagKey(it) == key }
+                    if (filtered.size != current.size) {
+                        updates.add(row.id to encodeTagNames(filtered))
+                    }
+                }
+                dao.deleteTagAndStripFromMails(key, updates)
+                true
+            }
+        }
+    }
+
+    private suspend fun loadCatalogUnlocked(): TagCatalog =
+        TagCatalog(dao.allTagWords().mapNotNull { it.toTagWord() })
+
+    private suspend fun sweepUnlocked(nowMillis: Long) {
+        val rows = dao.allTagWords()
+        if (rows.isEmpty()) return
+        val currentWords = ArrayList<TagWord>(rows.size)
+        for (row in rows) row.toTagWord()?.let { currentWords.add(it) }
+        val current = TagCatalog(currentWords)
+        val swept = sweepTagCatalog(current, nowMillis)
+        if (swept === current) return
+        val previousByKey = HashMap<String, TagWord>(current.words.size)
+        for (word in current.words) previousByKey[normalizeTagKey(word.name)] = word
+        val nextByKey = HashMap<String, TagWord>(swept.words.size)
+        for (word in swept.words) nextByKey[normalizeTagKey(word.name)] = word
+
+        val deletes = ArrayList<String>()
+        for (key in previousByKey.keys) {
+            if (key !in nextByKey) deletes.add(key)
+        }
+        val upserts = ArrayList<TagWordEntity>()
+        for ((key, word) in nextByKey) {
+            if (previousByKey[key] != word) upserts.add(word.toEntity())
+        }
+        if (deletes.isNotEmpty() || upserts.isNotEmpty()) {
+            dao.applyTagCatalogDiff(upserts, deletes)
+        }
+    }
 
     suspend fun countAll(): Int = withContext(io) { dao.countAll() }
 
@@ -216,6 +373,7 @@ class MailLocalStore(
 
     private companion object {
         const val TAG = "AinsmailSync"
+        const val META_TAGS_SEEDED = "tag_catalog_seeded"
         val writes = Mutex()
         val early = HashMap<String, EarlyLocal>()
     }

@@ -26,6 +26,7 @@ import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
 import com.ainscel.ainsmail.ui.settings.SettingsHomePane
 import com.ainscel.ainsmail.ui.settings.SettingsSection
 import com.ainscel.ainsmail.ui.settings.SettingsSectionPane
+import com.ainscel.ainsmail.ui.settings.TagSettingsPort
 import com.ainscel.ainsmail.ui.shell.OverlayController
 import com.ainscel.ainsmail.ui.shell.PageSurface
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,7 @@ internal fun MailNavHost(
     book: AccountBook,
     secrets: SecretStore,
     display: DisplayPreferences,
+    tagPort: TagSettingsPort,
     onRelogin: (Account) -> Unit,
     backStack: NavBackStack<NavKey>,
     overlay: OverlayController,
@@ -141,6 +143,7 @@ internal fun MailNavHost(
                         book = book,
                         secrets = secrets,
                         display = display,
+                        tagPort = tagPort,
                         accounts = mailbox.savedAccounts,
                         reauthAccountIds = mailbox.reauthAccountIds,
                         onRelogin = onRelogin,

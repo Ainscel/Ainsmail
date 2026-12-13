@@ -1,6 +1,7 @@
 package com.ainscel.ainsmail.ui.mailbox
 
 import com.ainscel.ainsmail.model.Account
+import com.ainscel.ainsmail.model.MAIL_TAG_LIMIT
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
@@ -8,9 +9,16 @@ import com.ainscel.ainsmail.model.ReadFilter
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.inScope
 import com.ainscel.ainsmail.model.inSection
+import com.ainscel.ainsmail.model.normalizeTagKey
+import com.ainscel.ainsmail.model.recordTagUsage
 
 /** 意图的唯一入口。调用方负责在返回之后发布一次投影。 */
-fun reduce(session: MailboxSession, intent: MailboxIntent, noticeId: Long): ReduceOutcome {
+fun reduce(
+    session: MailboxSession,
+    intent: MailboxIntent,
+    noticeId: Long,
+    nowMillis: Long = System.currentTimeMillis(),
+): ReduceOutcome {
     return when (intent) {
         is MailboxIntent.SelectScope -> {
             if (session.scope == intent.scope) {
@@ -57,7 +65,7 @@ fun reduce(session: MailboxSession, intent: MailboxIntent, noticeId: Long): Redu
         is MailboxIntent.DeleteMail -> ReduceOutcome(session.delete(setOf(intent.id), noticeId))
         MailboxIntent.ArchiveSelected -> ReduceOutcome(session.archive(session.selectedIds, noticeId))
         is MailboxIntent.SetType -> ReduceOutcome(session.setType(intent.type))
-        is MailboxIntent.AddTag -> addTag(session, intent.name, noticeId)
+        is MailboxIntent.AddTag -> addTag(session, intent.name, noticeId, nowMillis)
         is MailboxIntent.ConsumeNotice -> {
             if (session.notice?.id == intent.id) {
                 ReduceOutcome(session.copy(notice = null))
@@ -90,6 +98,7 @@ fun reduce(session: MailboxSession, intent: MailboxIntent, noticeId: Long): Redu
             session.copy(
                 accounts = intent.accounts,
                 mails = intent.mails,
+                catalog = intent.catalog,
                 scope = MailboxScope.All,
                 undo = null,
                 notice = null,
@@ -113,6 +122,27 @@ fun reduce(session: MailboxSession, intent: MailboxIntent, noticeId: Long): Redu
                         multiSelect = session.multiSelect && selected.isNotEmpty(),
                         undo = undo,
                     ),
+                )
+            }
+        }
+        is MailboxIntent.ReplaceCatalog -> {
+            if (session.catalog == intent.catalog) {
+                ReduceOutcome(session)
+            } else {
+                val keptTags = if (session.selectedTags.isEmpty()) {
+                    session.selectedTags
+                } else {
+                    session.selectedTags.filterTo(LinkedHashSet()) { tag ->
+                        val key = normalizeTagKey(tag)
+                        intent.catalog.find(tag) != null ||
+                            session.mails.any { mail -> mail.tagNames.any { normalizeTagKey(it) == key } }
+                    }
+                }
+                ReduceOutcome(
+                    session.copy(
+                        catalog = intent.catalog,
+                        selectedTags = keptTags,
+                    ).keepVisibleSelection(),
                 )
             }
         }
@@ -237,7 +267,12 @@ private fun MailboxSession.restoreUndo(): MailboxSession {
     return copy(mails = restored, undo = null, notice = null)
 }
 
-private fun addTag(session: MailboxSession, name: String, noticeId: Long): ReduceOutcome {
+private fun addTag(
+    session: MailboxSession,
+    name: String,
+    noticeId: Long,
+    nowMillis: Long,
+): ReduceOutcome {
     val trimmed = name.trim()
     if (trimmed.isEmpty()) return ReduceOutcome(session, AddTagResult.Blank)
     val targets = session.selectedIds.mapNotNull { id -> session.mails.find { it.id == id } }
@@ -248,31 +283,38 @@ private fun addTag(session: MailboxSession, name: String, noticeId: Long): Reduc
             AddTagResult.NeedsType,
         )
     }
-    val overLimit = targets.any { mail -> mail.tagNames.size >= 3 && trimmed !in mail.tagNames }
+    val existing = session.catalog.find(trimmed)
+    val canonical = existing?.name ?: trimmed
+    val key = normalizeTagKey(canonical)
+    val overLimit = targets.any { mail ->
+        mail.tagNames.size >= MAIL_TAG_LIMIT && mail.tagNames.none { normalizeTagKey(it) == key }
+    }
     if (overLimit) {
         return ReduceOutcome(
             session.copy(notice = Notice.TagLimit(noticeId)),
             AddTagResult.AtLimit,
         )
     }
-    val catalog = if (session.catalog.find(trimmed) != null) {
-        session.catalog
-    } else {
-        val type = targets.mapNotNull { it.type }.toSet().singleOrNull() ?: return ReduceOutcome(
-            session.copy(notice = Notice.TagMixedTypes(noticeId)),
-            AddTagResult.MixedTypes,
-        )
-        session.catalog.withPending(trimmed, type)
-    }
+    val poolType = existing?.type ?: targets.mapNotNull { it.type }.toSet().singleOrNull() ?: return ReduceOutcome(
+        session.copy(notice = Notice.TagMixedTypes(noticeId)),
+        AddTagResult.MixedTypes,
+    )
+    val usage = recordTagUsage(
+        catalog = session.catalog,
+        rawName = canonical,
+        mailType = poolType,
+        eventTimeMillis = nowMillis,
+        nowMillis = nowMillis,
+    )
     val updated = session.mails.map { mail ->
-        if (mail.id !in session.selectedIds || trimmed in mail.tagNames) {
+        if (mail.id !in session.selectedIds || mail.tagNames.any { normalizeTagKey(it) == key }) {
             mail
         } else {
-            mail.copy(tagNames = mail.tagNames + trimmed)
+            mail.copy(tagNames = mail.tagNames + canonical)
         }
     }
     return ReduceOutcome(
-        session.copy(mails = updated, catalog = catalog).clearSelection(),
+        session.copy(mails = updated, catalog = usage.catalog).clearSelection(),
         AddTagResult.Added,
     )
 }

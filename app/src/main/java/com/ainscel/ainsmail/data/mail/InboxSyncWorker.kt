@@ -24,7 +24,10 @@ class InboxSyncWorker(
         val graph = AppGraph.shared(applicationContext)
         graph.book.load()
         val ready = graph.book.directory.value as? AccountDirectory.Ready ?: return Result.success()
-        if (ready.accounts.isEmpty()) return Result.success()
+        if (ready.accounts.isEmpty()) {
+            graph.mailStore.sweepTagCatalog()
+            return Result.success()
+        }
         graph.liveSync.syncInboxes(ready.accounts.map { it.id })
         return Result.success()
     }

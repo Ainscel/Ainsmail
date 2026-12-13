@@ -7,6 +7,7 @@ import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.ReadFilter
 import com.ainscel.ainsmail.model.Section
+import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagPool
 
 /**
@@ -130,9 +131,15 @@ sealed interface MailboxIntent {
     data object Undo : MailboxIntent
     data class UseRealAccounts(val accounts: List<Account>) : MailboxIntent
     data class ReplaceAccounts(val accounts: List<Account>) : MailboxIntent
-    data class RestoreSamples(val accounts: List<Account>, val mails: List<Mail>) : MailboxIntent
+    data class RestoreSamples(
+        val accounts: List<Account>,
+        val mails: List<Mail>,
+        val catalog: TagCatalog,
+    ) : MailboxIntent
     /** 本地库 Flow 推送的邮件头；不改筛选与多选。 */
     data class ReplaceMails(val mails: List<Mail>) : MailboxIntent
+    /** 本地库 Flow 推送的全局标签池；若当前筛选含已删除标签则自动收起该筛选项。 */
+    data class ReplaceCatalog(val catalog: TagCatalog) : MailboxIntent
     data class ReportNeedsReauth(val accountId: String) : MailboxIntent
     data class ClearReauth(val accountId: String) : MailboxIntent
     data object ReportSyncFailed : MailboxIntent

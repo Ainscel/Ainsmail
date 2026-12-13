@@ -51,6 +51,7 @@ class MailLiveSync(
                 if (!cursor.recentSyncDone) continue
                 refreshAccount(accountId, RemoteFolder.Inbox, allowWindow = false)
             }
+            store.sweepTagCatalog()
         }
     }
 
@@ -233,11 +234,13 @@ class MailLiveSync(
                 if (openFolder?.isOpen == true) openFolder.close(false)
                 rebuildFolder(accountId, folder, path, imap)
                 pushSeenOn(imap, accountId, openFolder = null, openFolderName = null)
+                store.sweepTagCatalog()
                 return FirstSyncOutcome.Ok
             }
             saveIncremental(accountId, folder, path, cursor, probed)
             if (cursor.historySyncDone || !allowWindow) {
                 pushSeenOn(imap, accountId, openFolder, folder.name)
+                store.sweepTagCatalog()
                 return FirstSyncOutcome.Ok
             }
         } else if (!allowWindow) {
@@ -246,6 +249,7 @@ class MailLiveSync(
         if (openFolder?.isOpen == true) openFolder.close(false)
         fillWindow(accountId, folder, path, imap)
         pushSeenOn(imap, accountId, openFolder = null, openFolderName = null)
+        store.sweepTagCatalog()
         return FirstSyncOutcome.Ok
     }
 

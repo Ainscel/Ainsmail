@@ -389,6 +389,43 @@ class MailboxReducerTest {
         assertEquals(setOf("a", "c"), next.mails.ids())
         assertTrue(next.multiSelect)
     }
+
+    @Test
+    fun staleWordResurrectsAndReusesCanonicalCasingInReducer() {
+        val catalog = TagCatalog(listOf(TagWord("AI", MailType.Important, TagPool.Stale, lastUsedAt = 1L)))
+        val session = session(mail("a", type = MailType.Promo), catalog = catalog).selecting("a")
+
+        val outcome = reduce(session, MailboxIntent.AddTag(" ai "), noticeId = 1L, nowMillis = 1_000L)
+        assertEquals(AddTagResult.Added, outcome.tagResult)
+        assertEquals(listOf("AI"), outcome.session.mail("a").tagNames)
+        val word = outcome.session.catalog.find("AI")!!
+        assertEquals(TagPool.Active, word.pool)
+        assertEquals(MailType.Important, word.type)
+        assertEquals(1_000L, word.lastUsedAt)
+    }
+
+    @Test
+    fun replaceCatalogPrunesDeletedSelectedFilterTags() {
+        val initialCatalog = TagCatalog(
+            listOf(
+                TagWord("AI", MailType.Important, TagPool.Active),
+                TagWord("同事", MailType.Important, TagPool.Active),
+            ),
+        )
+        val session = session(
+            mail("a", tagNames = listOf("同事")),
+            catalog = initialCatalog,
+        ).copy(selectedTags = setOf("AI", "同事"))
+
+        val updated = reduce(
+            session,
+            MailboxIntent.ReplaceCatalog(
+                TagCatalog(listOf(TagWord("同事", MailType.Important, TagPool.Active))),
+            ),
+            noticeId = 1L,
+        ).session
+        assertEquals(setOf("同事"), updated.selectedTags)
+    }
 }
 
 private fun MailboxSession.selecting(vararg ids: String): MailboxSession =

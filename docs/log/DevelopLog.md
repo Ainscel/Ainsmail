@@ -694,3 +694,13 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 将 Task 4 拆分为 **4.1 标签池引擎、本地持久化与管理**（纯离线：衰减/晋升/复活纯函数引擎、Room v4→v5 `tag_words` 表与分类状态列、移除 `LocalMailOverlay` 临时内存抄写、多选打标弹窗补已有词选择、设置新增「标签」管理栏目）与 **4.2 DeepSeek 分类管道、提示词与队列调度**（在线模型接入、Prompt 加固、并发队列、退避/鉴权暂停与「分类中」精细化展示）。
 - 确认 DeepSeek V4 官方 OpenAI 兼容接口（`https://api.deepseek.com/chat/completions`）与默认模型 `deepseek-flash` 保持不变，调用时显式关闭思考（`thinking: {"type": "disabled"}`）并启用低温度与 JSON 输出格式以追求速度与成本控制。
 - 修正需求与边界：自动分类仅限收件箱及已归档原收件箱邮件（跳过草稿、已发送、已删除）；待定池采用邮件时间 + 24 小时去抖 + 乱序保护 + `max(平均间隔 + 5 天, 7 天)` 静默阈值；多选不同类型新增词对齐「一词只属一类一池」；标签匹配忽略大小写复用原写法；陈旧池允许手动删除；未配密钥或鉴权/余额暂停时不显示「分类中」；手动定类、清正文缓存及 `UIDVALIDITY` 重建均保持单封不重复请求。
+
+## 2026-12-13 17:38
+
+完成 Task 4.1：标签池引擎、本地持久化与管理。
+
+- **标签池纯函数引擎**：扩展 `TagCatalog.kt`（含忽略大小写键 `normalizeTagKey` 与元数据字段），新建 `TagPoolRules.kt` 实现活跃 180 天滚动变陈旧、陈旧复用回活跃、待定 45 天淘汰、次数 ≥ 2 按 `max(平均间隔 + 5 天, 7 天)` 衰减（含邮件时间基准、24 小时去抖、乱序保护）、满 4 次晋升活跃，以及设置页手动增删规则；新增 `TagPoolRulesTest`（7 项）。
+- **Room v4 → v5 与持久化不变量**：`MailHeaderEntity` 增加 `classificationState`（未分类/模型/手动），新建 `tag_words`（以 `normalizedName` 为主键保证一词只属一类一池）与 `app_meta`（保证起点词 `AI`、`同事`、`公司` 仅首次初始化一次，用户删光后不复活）；`MailLocalStore` 补齐词表观察、首次播种与衰减检查、手动定类、原子打标与级联删标；`SyncPolicy.reapplyPreserved` 同步回套分类与标签；启动与同步结束（`MailFirstSync` / `MailLiveSync` / `InboxSyncWorker`）触发轻量衰减检查。
+- **状态收口与多选打标升级**：`LocalMailOverlay` 移除从内存抄写类型与标签的临时逻辑，改为按字段局部覆盖，避免标记已读/归档误盖数据库写入的分类与标签；`MailboxViewModel` 订阅 `tag_words` 流并持久化多选改分类与打标，`ReplaceCatalog` 自动清理筛选中已删除标签；`MailListDialogs` 多选打标弹窗补全已有标签点选，筛选与打标改用 `FlowRow` 换行排布；补充 `LocalMailOverlayTest`、`MailboxReducerTest`、`SyncPolicyTest`。
+- **设置「标签」管理栏目**：`SettingsSection` 新增 `Tags`，新建 `TagSettingsViewModel`（通过轻量 `TagSettingsPort` 解耦数据层）与 `TagSettings`，按五类展示活跃/待定/陈旧三池，支持活跃与待定手动新增、三池手动删除（带确认框并级联清除邮件上该标签）。
+- `:app:testDebugUnitTest`（136 项全过）与 `:app:compileDebugKotlin` 全部通过（零警告）。下一步是 Task 4.2 DeepSeek 分类管道与队列。

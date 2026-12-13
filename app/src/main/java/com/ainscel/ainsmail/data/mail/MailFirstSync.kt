@@ -114,6 +114,7 @@ class MailFirstSync(
             }
             store.markHistoryDone(capped)
         }
+        store.sweepTagCatalog()
         outcomes
     }
 
