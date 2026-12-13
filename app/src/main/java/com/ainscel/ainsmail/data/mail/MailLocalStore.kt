@@ -16,12 +16,25 @@ import com.ainscel.ainsmail.model.starterTagWords
 import com.ainscel.ainsmail.model.sweepTagCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+/** 单封准备落盘的已清洗正文。 */
+data class SavedBodyEntry(
+    val id: String,
+    val html: String,
+    val markdown: String,
+    val preview: String,
+    val processedAt: Long,
+)
 
 /**
  * 邮件头本地 SSOT。外部数据先入库，上层只订这个 Flow。
@@ -35,6 +48,12 @@ class MailLocalStore(
     private val bodies: BodyFiles = BodyFiles(context.applicationContext.filesDir),
 ) {
     private val dao = db.mailDao()
+
+    /** 新信头入库或正文缓存失效时发出，零延迟唤醒后台正文洗涤管道。 */
+    val headersInserted: SharedFlow<Unit> = headersSignal.asSharedFlow()
+
+    /** 正文 Markdown 落盘完成后发出，供下游分类管道零延迟衔接。 */
+    val bodySaved: SharedFlow<Unit> = bodySavedSignal.asSharedFlow()
 
     fun observeMails(): Flow<List<Mail>> =
         dao.observeAll()
@@ -207,6 +226,7 @@ class MailLocalStore(
     suspend fun upsertHeaders(rows: List<MailHeaderEntity>) = writes.withLock {
         withContext(io) {
             dao.upsertHeadersPreservingLocal(rows.map { applyEarly(it) })
+            if (rows.isNotEmpty()) headersSignal.tryEmit(Unit)
         }
     }
 
@@ -215,6 +235,7 @@ class MailLocalStore(
             withContext(io) {
                 bodies.deleteFolder(accountId, remoteFolder)
                 dao.replaceFolderHeaders(accountId, remoteFolder, rows.map { applyEarly(it) })
+                if (rows.isNotEmpty()) headersSignal.tryEmit(Unit)
             }
         }
 
@@ -253,6 +274,7 @@ class MailLocalStore(
         withContext(io) {
             bodies.deleteAll()
             dao.clearAllBodies()
+            headersSignal.tryEmit(Unit)
         }
     }
 
@@ -267,8 +289,8 @@ class MailLocalStore(
         }
     }
 
-    suspend fun unprocessedIds(limit: Int = 40): List<String> = withContext(io) {
-        dao.unprocessedIds(limit)
+    suspend fun unprocessedRefs(limit: Int = 60): List<UnprocessedMailRef> = withContext(io) {
+        dao.unprocessedRefs(limit)
     }
 
     suspend fun findHeader(id: String): MailHeaderEntity? = withContext(io) { dao.findHeader(id) }
@@ -302,6 +324,7 @@ class MailLocalStore(
                     }
                 }
                 dao.clearBody(id)
+                headersSignal.tryEmit(Unit)
             }
         }
     }
@@ -316,14 +339,43 @@ class MailLocalStore(
         markdown: String,
         preview: String,
         processedAt: Long,
-    ): Boolean = writes.withLock {
-        withContext(io) {
-            val row = dao.findHeader(id) ?: return@withContext false
-            if (MailSyncGate.isDropped(row.accountId)) return@withContext false
-            val relative = bodyRelativeDir(row.accountId, row.remoteFolder, row.id)
-            bodies.write(relative, html, markdown)
-            dao.markBodyProcessed(row.id, relative, processedAt, preview)
-            true
+    ): Boolean = saveBodies(listOf(SavedBodyEntry(id, html, markdown, preview, processedAt))).contains(id)
+
+    /**
+     * 批量写正文文件并在单次 Room 事务内更新处理状态与列表预览，
+     * 避免每封单写引发多次全表 Flow 重算，视觉上整批预览同步刷出。
+     */
+    suspend fun saveBodies(entries: List<SavedBodyEntry>): Set<String> {
+        if (entries.isEmpty()) return emptySet()
+        return writes.withLock {
+            withContext(io) {
+                val headersById = HashMap<String, MailHeaderEntity>(entries.size)
+                for (row in dao.findHeaders(entries.map { it.id })) {
+                    headersById[row.id] = row
+                }
+                val updates = ArrayList<BodyProcessedUpdate>(entries.size)
+                val savedIds = HashSet<String>(entries.size)
+                for (entry in entries) {
+                    val row = headersById[entry.id] ?: continue
+                    if (MailSyncGate.isDropped(row.accountId)) continue
+                    val relative = bodyRelativeDir(row.accountId, row.remoteFolder, row.id)
+                    bodies.write(relative, entry.html, entry.markdown)
+                    updates.add(
+                        BodyProcessedUpdate(
+                            id = row.id,
+                            relativePath = relative,
+                            processedAt = entry.processedAt,
+                            preview = entry.preview,
+                        ),
+                    )
+                    savedIds.add(row.id)
+                }
+                if (updates.isNotEmpty()) {
+                    dao.markBodiesProcessed(updates)
+                    bodySavedSignal.tryEmit(Unit)
+                }
+                savedIds
+            }
         }
     }
 
@@ -376,6 +428,14 @@ class MailLocalStore(
         const val META_TAGS_SEEDED = "tag_catalog_seeded"
         val writes = Mutex()
         val early = HashMap<String, EarlyLocal>()
+        val headersSignal = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        val bodySavedSignal = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
     }
 }
 

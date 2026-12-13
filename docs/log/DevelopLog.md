@@ -704,3 +704,23 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **状态收口与多选打标升级**：`LocalMailOverlay` 移除从内存抄写类型与标签的临时逻辑，改为按字段局部覆盖，避免标记已读/归档误盖数据库写入的分类与标签；`MailboxViewModel` 订阅 `tag_words` 流并持久化多选改分类与打标，`ReplaceCatalog` 自动清理筛选中已删除标签；`MailListDialogs` 多选打标弹窗补全已有标签点选，筛选与打标改用 `FlowRow` 换行排布；补充 `LocalMailOverlayTest`、`MailboxReducerTest`、`SyncPolicyTest`。
 - **设置「标签」管理栏目**：`SettingsSection` 新增 `Tags`，新建 `TagSettingsViewModel`（通过轻量 `TagSettingsPort` 解耦数据层）与 `TagSettings`，按五类展示活跃/待定/陈旧三池，支持活跃与待定手动新增、三池手动删除（带确认框并级联清除邮件上该标签）。
 - `:app:testDebugUnitTest`（136 项全过）与 `:app:compileDebugKotlin` 全部通过（零警告）。下一步是 Task 4.2 DeepSeek 分类管道与队列。
+
+## 2026-12-13 18:45
+
+重构正文洗涤管道为事件驱动、按账号分轨并发与文件夹复用模式，解决新邮件列表预览等待过久及逐封缓慢加载的问题。
+
+- **事件驱动零延迟唤醒**：`MailLocalStore` 新增 `headersInserted` 与 `bodySaved` 两个 `SharedFlow` 信号（`upsertHeaders` / `replaceFolder` / `invalidateBody` / `clearMailCache` 自动触发 `headersInserted`；`saveBody` 触发 `bodySaved` 供 Task 4.2 下游分类管道直接衔接），彻底消除 `MailBodyPipeline` 原本最长 15 秒的空等轮询，空闲时零唤醒挂起。
+- **复用只读文件夹与同夹批量预取**：`ImapTextFetch` 新增 `ImapTextFolderSession`，同一账号同一文件夹连续拉取正文时只 `EXAMINE` 一次，去掉逐封 `exists()` / `open()` / `close()`，并对同夹最多 12 封未洗邮件一次性批量预取 UID 句柄与 `BODYSTRUCTURE`（`FetchProfile.Item.CONTENT_INFO`）；若复用会话遇刚到达的新 UID 返回空则自动重开一次复查，避免误判缺失。
+- **按账号分轨并发 + 性能闸门**：`MailDao` 新增 `UnprocessedMailRef` 精简查询；`MailBodyPipeline` 改为按账号并发（后台封顶 2 账号并行，用户点开的信不受后台名额阻塞并可在批内逐封抢占），消灭多账号穿插导致的反复 TLS 握手；Jsoup/CSS 清洗经 1 路 `Semaphore` 串行通过，防止多核飙频发烫。
+- **静止态高频快照合批**：`MailboxViewModel` 在保留交互期 `SnapshotHold` 零打扰的同时，对静止态 100ms 内的突发数据库推送做合批发布（首封零延迟上屏），避免多封快速落盘触发高频整表重组。
+- `:app:testDebugUnitTest`（136 项）与 `:app:compileDebugKotlin` 全部通过（零警告）。
+
+## 2026-12-13 18:55
+
+升级 IMAP 正文拉取至协议级批量 `UID FETCH` + 256KB 分块 + 跳过冗余 `text/plain` + 批量落盘事务，消除清缓存重拉时逐封串行 RTT 瓶颈。
+
+- **单次分块 16KB → 256KB**：`ImapSession.kt` 将 `mail.imaps.fetchsize` 提升至 `262144`，常见现代 HTML 邮件单次往返拉完，不再切碎成多次串行 RTT。
+- **纯内存选段跳过冗余纯文本**：`ImapTextFetch.kt` 新增 `planMimeTree` 与两阶段 `selectParts`，先纯内存扫描 MIME 结构树，有 `text/html` 时直接跳过 `text/plain` 不下载；同时将 `gb2312`/`gbk` 统一用超集 `GB18030` 解码防中文乱码。
+- **同夹批量 `UID FETCH` 灌回**：`ImapTextFolderSession.fetchBatch` 通过 `IMAPFolder.doCommand` 先发 1 条 `UID FETCH <uids> (UID BODYSTRUCTURE)` 拿到整批结构，再按段号（如 `"1"`、`"2"`、`"1.2"`）分组下发 1～2 条批量 `UID FETCH <groupUids> (UID BODY.PEEK[section]<0.524288>)` 一次性流式灌回正文；`decodeTransferText` 对 512KB 截断的 Base64 尾端做 4 字符边界对齐裁剪，避免解码器整块抛异常；罕见 `message/rfc822` 嵌套或未命中响应自动回退单封拉取。
+- **批量落盘事务**：`MailDao` / `MailLocalStore` 新增 `markBodiesProcessed` 与 `saveBodies`，`MailBodyPipeline` 每洗满 4 封合并为 1 次 Room 事务提交，列表整批刷出预览，且仍保留单许可 CPU 清洗限流与点击即时抢占。
+- 扩充 `ImapTextFetchTest` 覆盖 RFC 3501 段号规划、附件跳过、Base64/QP/GB18030 与截断 Base64 恢复；`:app:testDebugUnitTest`（139 项）与 `:app:compileDebugKotlin` 全部通过（零警告）。

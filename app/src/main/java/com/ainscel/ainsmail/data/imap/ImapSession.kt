@@ -112,9 +112,9 @@ private fun createStore(
     props["mail.imaps.ssl.enable"] = "true"
     props["mail.imaps.connectiontimeout"] = connectTimeoutMs.toString()
     props["mail.imaps.timeout"] = "60000"
-    // 按块取正文。调用方读到上限就停，不必把整段先收进内存。
+    // 按大块取正文：单封常见 HTML 一次往返拉完，同时仍支持读到上限即停。
     props["mail.imaps.partialfetch"] = "true"
-    props["mail.imaps.fetchsize"] = "16384"
+    props["mail.imaps.fetchsize"] = "262144"
     if (sniHost != null) {
         // 用直连 IPv4 时仍对原始域名做 SNI 与系统证书主机名校验。
         props["mail.imaps.ssl.socketFactory"] = SniVerifiedSslSocketFactory(sniHost)

@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
@@ -88,6 +89,8 @@ class MailboxViewModel(
     private var online = false
     private var snapshotPaused = false
     private var heldSnapshot: List<Mail>? = null
+    private var lastSnapshotAppliedAt = 0L
+    private var coalesceJob: Job? = null
     private val initiallySynced = HashSet<String>()
     private var session = MailboxSession(
         accounts = sampleAccounts,
@@ -227,10 +230,15 @@ class MailboxViewModel(
         if (snapshotPaused == paused) return
         snapshotPaused = paused
         if (paused) return
+        coalesceJob?.cancel()
+        coalesceJob = null
         val step = nextSnapshot(paused = false, held = heldSnapshot, incoming = null)
         heldSnapshot = step.held
         val apply = step.apply ?: return
-        if (!showingSamples) applySnapshot(apply)
+        if (!showingSamples) {
+            lastSnapshotAppliedAt = System.currentTimeMillis()
+            applySnapshot(apply)
+        }
     }
 
     /**
@@ -342,6 +350,8 @@ class MailboxViewModel(
     }
 
     private fun stopRealMailPipeline() {
+        coalesceJob?.cancel()
+        coalesceJob = null
         observeJob?.cancel()
         observeJob = null
         catalogJob?.cancel()
@@ -419,7 +429,33 @@ class MailboxViewModel(
         val step = nextSnapshot(snapshotPaused, heldSnapshot, mails)
         heldSnapshot = step.held
         val apply = step.apply ?: return
-        applySnapshot(apply)
+        scheduleSnapshotApply(apply)
+    }
+
+    /**
+     * 静止看列表时：首份快照零延迟上屏，100ms 内的连续突发写入合批成一次列表发布，
+     * 既不拖慢首封预览，又避免多封快洗连刷触发高频整表重组。
+     */
+    private fun scheduleSnapshotApply(mails: List<Mail>) {
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastSnapshotAppliedAt
+        if (coalesceJob == null && elapsed >= SNAPSHOT_COALESCE_MS) {
+            lastSnapshotAppliedAt = now
+            applySnapshot(mails)
+            return
+        }
+        heldSnapshot = mails
+        if (coalesceJob?.isActive == true) return
+        val waitMs = (SNAPSHOT_COALESCE_MS - elapsed).coerceIn(16L, SNAPSHOT_COALESCE_MS)
+        coalesceJob = viewModelScope.launch {
+            delay(waitMs)
+            coalesceJob = null
+            if (showingSamples || snapshotPaused) return@launch
+            val latest = heldSnapshot ?: return@launch
+            heldSnapshot = null
+            lastSnapshotAppliedAt = System.currentTimeMillis()
+            applySnapshot(latest)
+        }
     }
 
     private fun applySnapshot(mails: List<Mail>) {
@@ -533,6 +569,8 @@ class MailboxViewModel(
     }
 
     companion object {
+        private const val SNAPSHOT_COALESCE_MS = 100L
+
         fun factory(
             accounts: List<Account>,
             mails: List<Mail>,

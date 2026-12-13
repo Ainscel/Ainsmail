@@ -7,13 +7,29 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
-/** 本机回写只带这三列。类型和标签留给分类任务。 */
+/** 本机回写只带这三列。类型和标签走独立接口。 */
 data class LocalMailWrite(
     val id: String,
     val unread: Boolean,
     val archived: Boolean,
     val locallyDeleted: Boolean,
     val seenPending: Boolean,
+)
+
+/** 未洗邮件的精简索引，供洗涤管道按账号分轨与同夹批量预取使用。 */
+data class UnprocessedMailRef(
+    val id: String,
+    val accountId: String,
+    val remoteFolder: String,
+    val uid: Long,
+)
+
+/** 批量写回正文处理状态的轻量条目。 */
+data class BodyProcessedUpdate(
+    val id: String,
+    val relativePath: String,
+    val processedAt: Long,
+    val preview: String,
 )
 
 @Dao
@@ -210,6 +226,13 @@ interface MailDao {
     )
     suspend fun markBodyProcessed(id: String, relativePath: String, processedAt: Long, preview: String)
 
+    @Transaction
+    suspend fun markBodiesProcessed(updates: List<BodyProcessedUpdate>) {
+        for (item in updates) {
+            markBodyProcessed(item.id, item.relativePath, item.processedAt, item.preview)
+        }
+    }
+
     @Query(
         """
         UPDATE mail_headers
@@ -229,13 +252,13 @@ interface MailDao {
 
     @Query(
         """
-        SELECT id FROM mail_headers
+        SELECT id, accountId, remoteFolder, uid FROM mail_headers
         WHERE bodyProcessedAt IS NULL AND locallyDeleted = 0
         ORDER BY timeMillis DESC
         LIMIT :limit
         """,
     )
-    suspend fun unprocessedIds(limit: Int): List<String>
+    suspend fun unprocessedRefs(limit: Int): List<UnprocessedMailRef>
 
     @Query("DELETE FROM folder_sync_cursors WHERE accountId IN (:accountIds)")
     suspend fun deleteCursors(accountIds: List<String>)
