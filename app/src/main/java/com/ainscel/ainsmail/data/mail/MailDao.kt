@@ -343,7 +343,7 @@ interface MailDao {
           AND tagNamesCsv = ''
           AND bodyProcessedAt IS NOT NULL
           AND bodyRelativePath != ''
-        ORDER BY timeMillis DESC
+        ORDER BY timeMillis ASC
         """,
     )
     suspend fun untaggedClassifiedInboxHeaders(
@@ -383,7 +383,7 @@ interface MailDao {
         WHERE typeName IS NOT NULL
           AND bodyProcessedAt IS NOT NULL
           AND bodyRelativePath != ''
-        ORDER BY timeMillis DESC
+        ORDER BY timeMillis ASC
         """,
     )
     suspend fun classifiedInboxHeadersInWindow(

@@ -19,8 +19,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -108,6 +111,11 @@ internal fun DeepSeekTuningAndUsage(
     onResetTokenUsage: () -> Unit,
 ) {
     var confirmReset by rememberSaveable { mutableStateOf(false) }
+    var sliderValue by remember { mutableFloatStateOf(concurrency.toFloat()) }
+    LaunchedEffect(concurrency) {
+        sliderValue = concurrency.toFloat()
+    }
+    val tokenFormatter = remember { NumberFormat.getIntegerInstance(Locale.US) }
 
     HorizontalDivider(
         modifier = Modifier.padding(top = 20.dp, bottom = 12.dp),
@@ -115,13 +123,19 @@ internal fun DeepSeekTuningAndUsage(
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val displayConcurrency = sliderValue.roundToInt().coerceIn(AI_CONCURRENCY_MIN, AI_CONCURRENCY_MAX)
         Text(
-            text = stringResource(R.string.settings_ai_concurrency_title, concurrency),
+            text = stringResource(R.string.settings_ai_concurrency_title, displayConcurrency),
             style = MaterialTheme.typography.titleSmall,
         )
         Slider(
-            value = concurrency.toFloat(),
-            onValueChange = { onConcurrencyChange(it.roundToInt()) },
+            value = sliderValue,
+            onValueChange = { sliderValue = it },
+            onValueChangeFinished = {
+                val target = sliderValue.roundToInt().coerceIn(AI_CONCURRENCY_MIN, AI_CONCURRENCY_MAX)
+                sliderValue = target.toFloat()
+                if (target != concurrency) onConcurrencyChange(target)
+            },
             valueRange = AI_CONCURRENCY_MIN.toFloat()..AI_CONCURRENCY_MAX.toFloat(),
             steps = AI_CONCURRENCY_MAX - AI_CONCURRENCY_MIN - 1,
         )
@@ -191,9 +205,9 @@ internal fun DeepSeekTuningAndUsage(
                 Text(
                     text = stringResource(
                         R.string.settings_ai_usage_input,
-                        formatTokenCount(tokenUsage.promptTokens),
-                        formatTokenCount(tokenUsage.cacheHitTokens),
-                        formatTokenCount(tokenUsage.cacheMissTokens),
+                        tokenFormatter.format(tokenUsage.promptTokens),
+                        tokenFormatter.format(tokenUsage.cacheHitTokens),
+                        tokenFormatter.format(tokenUsage.cacheMissTokens),
                         tokenUsage.cacheHitPercent,
                     ),
                     style = MaterialTheme.typography.bodySmall,
@@ -202,8 +216,8 @@ internal fun DeepSeekTuningAndUsage(
                 Text(
                     text = stringResource(
                         R.string.settings_ai_usage_output,
-                        formatTokenCount(tokenUsage.completionTokens),
-                        formatTokenCount(tokenUsage.totalTokens),
+                        tokenFormatter.format(tokenUsage.completionTokens),
+                        tokenFormatter.format(tokenUsage.totalTokens),
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -235,9 +249,6 @@ internal fun DeepSeekTuningAndUsage(
         )
     }
 }
-
-private fun formatTokenCount(value: Long): String =
-    NumberFormat.getIntegerInstance(Locale.US).format(value)
 
 @Composable
 internal fun SectionTitle(text: String) {

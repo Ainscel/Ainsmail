@@ -1,5 +1,6 @@
 package com.ainscel.ainsmail.data.classify
 
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagCollectionConfig
@@ -13,6 +14,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -472,6 +474,233 @@ class MailClassificationPipelineTest {
             awaitCondition { store.committed.containsKey("m1") }
             assertEquals(ClassificationStatus.Active, pipeline.state.value.status)
             assertEquals(1, classifyCalls.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun modeBTransientFailureRetriesAndRecoversOnOnlineReset() = runBlocking {
+        val store = FakeClassificationStore()
+        store.putMail(mail("m1", subject = "信1", timeMillis = 100L, bodyReady = true), markdown = "1")
+        val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val prefsChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val mode = AtomicReference(
+            TagCollectionConfig(enabled = true, scheme = TagCollectionScheme.BatchBootstrap),
+        )
+        val bootstrapAttempts = AtomicInteger(0)
+        val shouldFailBootstrap = AtomicBoolean(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = MailClassificationPipeline(
+                store = store,
+                classifier = object : MailClassifier {
+                    override suspend fun classify(input: ClassificationInput): ClassificationResult =
+                        ClassificationResult.Ok(MailType.Important, listOf("新词"))
+                },
+                configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+                configChanged = configChanged,
+                io = Dispatchers.Default,
+                collectionConfigProvider = { mode.get() },
+                preferencesChanged = prefsChanged,
+                runAutoBootstrap = {
+                    bootstrapAttempts.incrementAndGet()
+                    if (shouldFailBootstrap.get()) {
+                        TagAiActionResult.Failed(reason = "SocketTimeoutException")
+                    } else {
+                        mode.set(TagCollectionConfig(enabled = false, scheme = TagCollectionScheme.BatchBootstrap))
+                        prefsChanged.tryEmit(Unit)
+                        TagAiActionResult.Bootstrapped(listOf("新词"))
+                    }
+                },
+                baseBackoffMs = 15L,
+                minWaitMs = 10L,
+                isAccountDropped = { false },
+                logWarn = {},
+            )
+            pipeline.attach(scope)
+            pipeline.setOnline(true)
+            pipeline.resume {}
+
+            // 连续 3 次临时失败后进入静默等待（不再无限空转）。
+            awaitCondition { bootstrapAttempts.get() == 3 }
+            delay(80)
+            assertEquals(3, bootstrapAttempts.get())
+            assertEquals(ClassificationStatus.PausedForBootstrap, pipeline.state.value.status)
+
+            // 断网再恢复联网后，自动复位并成功完成归纳与常规分类。
+            shouldFailBootstrap.set(false)
+            pipeline.setOnline(false)
+            awaitCondition { pipeline.state.value.status == ClassificationStatus.PausedForBootstrap }
+            pipeline.setOnline(true)
+
+            awaitCondition { store.committed.containsKey("m1") }
+            assertEquals(4, bootstrapAttempts.get())
+            assertEquals(ClassificationStatus.Active, pipeline.state.value.status)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun offlineHidesClassifyingStatusAndPriorityOutOfWindowMailRetriesAfterTransientError() = runBlocking {
+        val store = FakeClassificationStore()
+        store.putMail(mail("m1", subject = "最新1", timeMillis = 200L, bodyReady = true), markdown = "1")
+        store.putMail(mail("m-old", subject = "超窗信", timeMillis = 100L, bodyReady = true), markdown = "2")
+        val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val oldAttempts = AtomicInteger(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = MailClassificationPipeline(
+                store = store,
+                classifier = object : MailClassifier {
+                    override suspend fun classify(input: ClassificationInput): ClassificationResult {
+                        if (input.subject == "超窗信" && oldAttempts.incrementAndGet() == 1) {
+                            return ClassificationResult.Retryable(RetryableKind.TransportOrServer, "http_503")
+                        }
+                        return ClassificationResult.Ok(MailType.Notice, listOf("账单"))
+                    }
+                },
+                configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+                configChanged = configChanged,
+                io = Dispatchers.Default,
+                concurrencyProvider = { 1 },
+                autoClassifyLimitProvider = { 1 },
+                baseBackoffMs = 15L,
+                minWaitMs = 10L,
+                isAccountDropped = { false },
+                logWarn = {},
+            )
+            pipeline.attach(scope)
+            pipeline.resume {}
+
+            // 离线状态不显示「分类中」。
+            awaitCondition { pipeline.state.value.status == ClassificationStatus.Offline }
+            assertFalse(pipeline.state.value.showClassifyingEnabled)
+
+            // 联网后分类窗口内 m1，并测试超窗优先邮件遇 503 后自动重试成功。
+            pipeline.setOnline(true)
+            awaitCondition { store.committed.containsKey("m1") }
+            assertEquals(ClassificationStatus.Active, pipeline.state.value.status)
+
+            pipeline.prioritize("m-old")
+            awaitCondition { store.committed.containsKey("m-old") }
+            assertEquals(2, oldAttempts.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun unlimitedWindowReachesPastFortyParkedMailsAndExternalPauseDrainsWorkers() = runBlocking {
+        val store = FakeClassificationStore()
+        for (i in 1..42) {
+            store.putMail(
+                mail("m-$i", subject = if (i <= 41) "bad-$i" else "good-$i", timeMillis = (100 - i).toLong(), bodyReady = true),
+                markdown = "正文$i",
+            )
+        }
+        val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val goodStarted = CompletableDeferred<Unit>()
+        val allowGoodFinish = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = MailClassificationPipeline(
+                store = store,
+                classifier = object : MailClassifier {
+                    override suspend fun classify(input: ClassificationInput): ClassificationResult {
+                        if (input.subject.startsWith("bad-")) {
+                            return ClassificationResult.Retryable(RetryableKind.InvalidOutput, "bad_json")
+                        }
+                        goodStarted.complete(Unit)
+                        allowGoodFinish.await()
+                        return ClassificationResult.Ok(MailType.Important, listOf("公司"))
+                    }
+                },
+                configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+                configChanged = configChanged,
+                io = Dispatchers.Default,
+                concurrencyProvider = { 6 },
+                autoClassifyLimitProvider = { 0 },
+                baseBackoffMs = 10L,
+                minWaitMs = 5L,
+                isAccountDropped = { false },
+                logWarn = {},
+            )
+            pipeline.attach(scope)
+            pipeline.setOnline(true)
+            pipeline.resume {}
+
+            // 即使前 41 封全部因坏输出被暂搁，第 42 封仍能突破 40 封上限进入分类。
+            withTimeout(5_000L) { goodStarted.await() }
+            var ranAfterDrain = false
+            val pauseJob = async {
+                pipeline.runWithWorkersPaused {
+                    ranAfterDrain = store.committed.containsKey("m-42")
+                }
+            }
+            delay(30)
+            assertFalse(ranAfterDrain)
+            allowGoodFinish.complete(Unit)
+            pauseJob.await()
+            assertTrue(ranAfterDrain)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun concurrentTransportFailureWaveCountsAsSingleBackoffStep() = runBlocking {
+        val store = FakeClassificationStore()
+        for (i in 1..4) {
+            store.putMail(mail("w-$i", subject = "wave-$i", timeMillis = (100 - i).toLong(), bodyReady = true), markdown = "$i")
+        }
+        val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val firstWaveStarted = AtomicInteger(0)
+        val releaseWave = CompletableDeferred<Unit>()
+        val secondWaveCount = AtomicInteger(0)
+        val failFirstWave = AtomicBoolean(true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = MailClassificationPipeline(
+                store = store,
+                classifier = object : MailClassifier {
+                    override suspend fun classify(input: ClassificationInput): ClassificationResult {
+                        return if (failFirstWave.get()) {
+                            if (firstWaveStarted.incrementAndGet() == 4) {
+                                releaseWave.complete(Unit)
+                            }
+                            releaseWave.await()
+                            ClassificationResult.Retryable(RetryableKind.TransportOrServer, "http_503")
+                        } else {
+                            secondWaveCount.incrementAndGet()
+                            ClassificationResult.Ok(MailType.Important, emptyList())
+                        }
+                    }
+                },
+                configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+                configChanged = configChanged,
+                io = Dispatchers.Default,
+                concurrencyProvider = { 4 },
+                baseBackoffMs = 60L,
+                maxBackoffMs = 5_000L,
+                minWaitMs = 10L,
+                isAccountDropped = { false },
+                logWarn = {},
+            )
+            pipeline.attach(scope)
+            pipeline.setOnline(true)
+            pipeline.resume {}
+
+            withTimeout(2_000L) { releaseWave.await() }
+            delay(15)
+            failFirstWave.set(false)
+            // 若 4 路并发同时叠加退避指数，将跳到 60<<3 = 480ms；仅步进一次则 60ms 后即可快速完成。
+            withTimeout(300L) {
+                while (store.committed.size < 4) delay(10)
+            }
+            assertEquals(4, store.committed.size)
+            assertEquals(4, secondWaveCount.get())
         } finally {
             scope.cancel()
         }

@@ -43,6 +43,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.model.AI_MODE_A_AUTO_CLOSE_THRESHOLD
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TAG_PENDING_PROMOTE_COUNT
 import com.ainscel.ainsmail.model.TagCollectionConfig
@@ -122,11 +123,13 @@ fun TagSettings(
                     }
                 }
 
+                val manualEditEnabled = !state.saving && state.activeBusyAction == null
                 TagPoolSection(
                     title = stringResource(R.string.settings_tags_active_title),
                     hint = stringResource(R.string.settings_tags_active_hint),
                     words = state.activeWords,
                     showPendingCount = false,
+                    enabled = manualEditEnabled,
                     onAdd = { onOpenAddDialog(TagPool.Active) },
                     onDelete = { deletingWordName = it.name },
                 )
@@ -138,6 +141,7 @@ fun TagSettings(
                     hint = stringResource(R.string.settings_tags_pending_hint),
                     words = state.pendingWords,
                     showPendingCount = true,
+                    enabled = manualEditEnabled,
                     onAdd = { onOpenAddDialog(TagPool.Pending) },
                     onDelete = { deletingWordName = it.name },
                 )
@@ -149,6 +153,7 @@ fun TagSettings(
                     hint = stringResource(R.string.settings_tags_stale_hint),
                     words = state.staleWords,
                     showPendingCount = false,
+                    enabled = manualEditEnabled,
                     onAdd = null,
                     onDelete = { deletingWordName = it.name },
                 )
@@ -166,7 +171,7 @@ fun TagSettings(
         AddTagWordDialog(
             type = state.selectedType,
             pool = targetPool,
-            saving = state.saving,
+            saving = state.saving || state.activeBusyAction != null,
             error = state.addError,
             onClearError = onClearAddError,
             onDismiss = onDismissAddDialog,
@@ -178,7 +183,7 @@ fun TagSettings(
     if (toDelete != null) {
         DeleteTagWordDialog(
             wordName = toDelete,
-            saving = state.saving,
+            saving = state.saving || state.activeBusyAction != null,
             onDismiss = { deletingWordName = null },
             onConfirm = {
                 deletingWordName = null
@@ -367,6 +372,7 @@ private fun TagPoolSection(
     hint: String,
     words: List<TagWord>,
     showPendingCount: Boolean,
+    enabled: Boolean,
     onAdd: (() -> Unit)?,
     onDelete: (TagWord) -> Unit,
 ) {
@@ -381,7 +387,7 @@ private fun TagPoolSection(
                 modifier = Modifier.weight(1f),
             )
             if (onAdd != null) {
-                TextButton(onClick = onAdd) {
+                TextButton(onClick = onAdd, enabled = enabled) {
                     Text(stringResource(R.string.settings_tags_add_button))
                 }
             }
@@ -416,6 +422,7 @@ private fun TagPoolSection(
                     }
                     InputChip(
                         selected = false,
+                        enabled = enabled,
                         onClick = { onDelete(word) },
                         label = { Text(label) },
                         trailingIcon = {
@@ -533,16 +540,24 @@ private fun aiOutcomeMessage(outcome: TagAiOutcome): String = when (outcome) {
             outcome.addedNames.joinToString("、"),
         )
     }
-    is TagAiOutcome.Backfilled -> stringResource(
-        R.string.settings_tags_ai_backfill_done,
-        outcome.taggedCount,
-        outcome.scannedCount,
-    )
-    is TagAiOutcome.Retagged -> stringResource(
-        R.string.settings_tags_ai_retag_done,
-        outcome.updatedCount,
-        outcome.scannedCount,
-    )
+    is TagAiOutcome.Backfilled -> {
+        val base = stringResource(
+            R.string.settings_tags_ai_backfill_done,
+            outcome.taggedCount,
+            outcome.scannedCount,
+        )
+        val halt = outcome.haltReason
+        if (halt == null) base else stringResource(R.string.settings_tags_ai_partial_halt, base, haltMessage(halt))
+    }
+    is TagAiOutcome.Retagged -> {
+        val base = stringResource(
+            R.string.settings_tags_ai_retag_done,
+            outcome.updatedCount,
+            outcome.scannedCount,
+        )
+        val halt = outcome.haltReason
+        if (halt == null) base else stringResource(R.string.settings_tags_ai_partial_halt, base, haltMessage(halt))
+    }
     is TagAiOutcome.Organized -> if (outcome.merges.isEmpty()) {
         stringResource(R.string.settings_tags_ai_organize_clean)
     } else {
@@ -552,9 +567,17 @@ private fun aiOutcomeMessage(outcome: TagAiOutcome): String = when (outcome) {
         stringResource(R.string.settings_tags_ai_organize_done, outcome.merges.size, summary)
     }
     TagAiOutcome.NothingToProcess -> stringResource(R.string.settings_tags_ai_nothing)
-    TagAiOutcome.MissingApiKey -> stringResource(R.string.settings_tags_ai_no_key)
-    TagAiOutcome.AuthInvalid -> stringResource(R.string.classify_halt_auth)
-    TagAiOutcome.InsufficientBalance -> stringResource(R.string.classify_halt_balance)
-    TagAiOutcome.BadModel -> stringResource(R.string.classify_halt_model)
+    TagAiOutcome.MissingApiKey -> haltMessage(HaltReason.MissingApiKey)
+    TagAiOutcome.AuthInvalid -> haltMessage(HaltReason.AuthInvalid)
+    TagAiOutcome.InsufficientBalance -> haltMessage(HaltReason.InsufficientBalance)
+    TagAiOutcome.BadModel -> haltMessage(HaltReason.BadModel)
     TagAiOutcome.Failed -> stringResource(R.string.settings_tags_ai_failed)
+}
+
+@Composable
+private fun haltMessage(reason: HaltReason): String = when (reason) {
+    HaltReason.MissingApiKey -> stringResource(R.string.settings_tags_ai_no_key)
+    HaltReason.AuthInvalid -> stringResource(R.string.classify_halt_auth)
+    HaltReason.InsufficientBalance -> stringResource(R.string.classify_halt_balance)
+    HaltReason.BadModel -> stringResource(R.string.classify_halt_model)
 }

@@ -27,7 +27,7 @@ class DeepSeekClassifier(
         configProvider: () -> DeepSeekConfig?,
         io: CoroutineDispatcher,
         endpoint: String = DEEPSEEK_CHAT_ENDPOINT,
-        httpPost: (url: String, apiKey: String, requestBody: String) -> ClassifierHttpResponse,
+        httpPost: suspend (url: String, apiKey: String, requestBody: String) -> ClassifierHttpResponse,
         zone: ZoneId = ZoneId.systemDefault(),
         onUsage: (TokenUsage) -> Unit = {},
         logWarn: (String) -> Unit = { message -> Log.w(TAG, message) },

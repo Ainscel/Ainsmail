@@ -842,3 +842,14 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **Task 6（UI、页面与静态样式收束）**：将原 Task 6 中的静态样式、深浅色与 WebView 底色融合及 Credential Manager 弹窗评估拆出，独立成静态视觉收束阶段。
 - **Task 7（全链路缺陷检查）**：保留为独立检查占位，具体检查行为待 Task 6 完成后再构思。
 - **Task 8（手势与交互闭环）** & **Task 9（动效与光影润色）**：分别承接原 Task 5 手势与原 Task 6 动效/光影条目；「本期不做」顺延为 Task 10。
+
+
+## 2026-12-14 01:16
+
+完成 Task 4.2 / 4.3 全面代码审查并按计划全量修复（8 项 Bug、4 项架构重构与 5 项性能/细节优化）。
+
+- **领域规则与去抖加固**：`AiSettings` 抽离统一批量样本上限纯函数 `effectiveBatchTagLimit`（「全部(0)」与「100」统一收敛到 60，消除倒挂与魔数双写）并下沉 `HaltReason` 消除 `ClassificationHaltKind` 镜像映射；`TagPoolRules` 支持 `recentTriggersByKey` 堵住 `DESC`/并发乱序分类时同日连发旧信绕过 24h 去抖的问题，聚合同 `keep` 合并摘要并抽离差异计算 helper；`MailDao` 批量补打/重打标外层改按 `timeMillis ASC` 返回；`MailLocalStore` 维护有界会话级触发时间戳、`commitRetagMail` 标签无变更跳过写库，并收口重复类型解析与播种样板。
+- **DeepSeek 客户端与提示词**：`DeepSeekClient` 通过 `Job.invokeOnCompletion` 响应协程取消中断 `HttpURLConnection` 并在异常路径 `ensureActive()`，未知 HTTP 400 转为 `InvalidOutput` 避免全队列无限退避，修复 `parseRetryAfterMs` 乘法溢出；`ClassificationInput` 新增 `lockedType` 在不破坏 `system` 前缀缓存的前提下锁定原分类供补标/重打标复用；`ClassificationPrompt` 补齐批量归纳代理项安全截断与 JSON 解析 helper。
+- **管道调度与 AI 服务互斥**：`MailClassificationPipeline` 修复方案 B 自动归纳临时失败永久卡死（退避重试并在联网/回前台复位）、优先插队仅在真实发射后出队且超窗失败自动重入退避重试、「全部」模式动态扩大扫描限额突破 40 封死角、同波并发传输失败仅计一次退避步进、新增 `Offline` 状态隐藏离线「分类中」以及 `runWithWorkersPaused` 供外部整理排空在途 worker；`TagPoolAiService` 合并为单把 `actionMutex` 并联动排空管道、半途遇 401/402/BadModel 透出 `haltReason`、传入 `lockedType`、`TOOL_MAX_TOKENS` 放宽至 1024；抽离 `MailClassificationWiring.kt`。
+- **投影、装配与设置页收口**：`MailboxProjection` 将分类窗口收集并入 `scanRows` 单遍扫描并在已降序时跳过 $O(N \log N)$ 排序；`MailAppPorts.kt` 承接根界面 Port 装配；`SecretsViewModel` 收口 `AiPreferences` 订阅，并发滑块改在 `onValueChangeFinished` 提交并 `remember` 复用 `NumberFormat`；`TagSettings` / `TagSettingsViewModel` 在 AI 工具运行期间禁用手动增删并展示半途中断原因。
+- 扩充 9 项回归单测覆盖上述全部缺陷；`:app:testDebugUnitTest`（176 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。

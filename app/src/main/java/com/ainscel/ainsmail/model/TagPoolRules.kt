@@ -121,7 +121,8 @@ fun planTagPoolMerge(
     val keptKeys = HashSet<String>()
     val removedKeys = HashSet<String>()
     val replacementByKey = HashMap<String, String>()
-    val appliedMerges = ArrayList<AppliedTagMerge>()
+    val appliedByKeepKey = LinkedHashMap<String, MutableList<String>>()
+    val keepNameByKey = HashMap<String, String>()
     val upsertedByKey = LinkedHashMap<String, TagWord>()
 
     for (group in groups) {
@@ -147,21 +148,24 @@ fun planTagPoolMerge(
         if (validRemoved.isEmpty()) continue
 
         keptKeys.add(keepKey)
+        keepNameByKey[keepKey] = keepWord.name
         var merged = upsertedByKey[keepKey] ?: keepWord
-        val removedNames = ArrayList<String>(validRemoved.size)
+        val removedList = appliedByKeepKey.getOrPut(keepKey) { ArrayList(validRemoved.size) }
         for (other in validRemoved) {
             val otherKey = normalizeTagKey(other.name)
             removedKeys.add(otherKey)
             replacementByKey[otherKey] = keepWord.name
-            removedNames.add(other.name)
+            removedList.add(other.name)
             merged = combineTagWords(merged, other, nowMillis)
         }
         upsertedByKey[keepKey] = merged
-        appliedMerges.add(AppliedTagMerge(keep = keepWord.name, removed = removedNames))
     }
 
-    if (appliedMerges.isEmpty()) {
+    if (appliedByKeepKey.isEmpty()) {
         return TagPoolMergePlan(emptyList(), emptyList(), emptyList(), emptyMap())
+    }
+    val appliedMerges = appliedByKeepKey.map { (keepKey, removed) ->
+        AppliedTagMerge(keep = keepNameByKey.getValue(keepKey), removed = removed)
     }
 
     val updatedMailTags = LinkedHashMap<String, List<String>>()
@@ -261,11 +265,9 @@ fun planModelClassification(
     rawTags: List<String>,
     mailTimeMillis: Long,
     nowMillis: Long,
+    recentTriggersByKey: Map<String, Collection<Long>> = emptyMap(),
 ): ModelClassificationPlan {
-    val previousByKey = HashMap<String, TagWord>(catalog.words.size * 2)
-    for (word in catalog.words) {
-        previousByKey[normalizeTagKey(word.name)] = word
-    }
+    val previousByKey = indexWordsByKey(catalog)
 
     val finalTags = ArrayList<String>(MAIL_TAG_LIMIT)
     val seenKeys = HashSet<String>(MAIL_TAG_LIMIT * 2)
@@ -289,21 +291,17 @@ fun planModelClassification(
             mailType = type,
             eventTimeMillis = mailTimeMillis,
             nowMillis = nowMillis,
+            recentTriggers = recentTriggersByKey[key].orEmpty(),
         )
         val canonical = usage.canonicalName ?: continue
         current = usage.catalog
         finalTags.add(canonical)
     }
 
-    val changedWords = ArrayList<TagWord>()
-    for (word in current.words) {
-        val key = normalizeTagKey(word.name)
-        if (previousByKey[key] != word) changedWords.add(word)
-    }
     return ModelClassificationPlan(
         finalTags = finalTags,
         catalog = current,
-        changedWords = changedWords,
+        changedWords = diffChangedWords(previousByKey, current),
     )
 }
 
@@ -319,11 +317,9 @@ fun planMailRetag(
     rawTags: List<String>,
     mailTimeMillis: Long,
     nowMillis: Long,
+    recentTriggersByKey: Map<String, Collection<Long>> = emptyMap(),
 ): ModelClassificationPlan {
-    val previousByKey = HashMap<String, TagWord>(catalog.words.size * 2)
-    for (word in catalog.words) {
-        previousByKey[normalizeTagKey(word.name)] = word
-    }
+    val previousByKey = indexWordsByKey(catalog)
     val existingKeys = HashSet<String>(existingTags.size * 2)
     for (tag in existingTags) {
         val key = normalizeTagKey(tag)
@@ -347,6 +343,7 @@ fun planMailRetag(
                 mailType = type,
                 eventTimeMillis = mailTimeMillis,
                 nowMillis = nowMillis,
+                recentTriggers = recentTriggersByKey[key].orEmpty(),
             )
             val canonical = usage.canonicalName ?: continue
             current = usage.catalog
@@ -354,16 +351,28 @@ fun planMailRetag(
         }
     }
 
-    val changedWords = ArrayList<TagWord>()
-    for (word in current.words) {
-        val key = normalizeTagKey(word.name)
-        if (previousByKey[key] != word) changedWords.add(word)
-    }
     return ModelClassificationPlan(
         finalTags = finalTags,
         catalog = current,
-        changedWords = changedWords,
+        changedWords = diffChangedWords(previousByKey, current),
     )
+}
+
+private fun indexWordsByKey(catalog: TagCatalog): Map<String, TagWord> {
+    val map = HashMap<String, TagWord>(catalog.words.size * 2)
+    for (word in catalog.words) {
+        map[normalizeTagKey(word.name)] = word
+    }
+    return map
+}
+
+private fun diffChangedWords(previousByKey: Map<String, TagWord>, updated: TagCatalog): List<TagWord> {
+    val changed = ArrayList<TagWord>()
+    for (word in updated.words) {
+        val key = normalizeTagKey(word.name)
+        if (previousByKey[key] != word) changed.add(word)
+    }
+    return changed
 }
 
 /**
@@ -424,6 +433,7 @@ fun recordTagUsage(
     mailType: MailType,
     eventTimeMillis: Long,
     nowMillis: Long,
+    recentTriggers: Collection<Long> = emptyList(),
 ): TagUsageOutcome {
     val trimmed = sanitizeTagName(rawName)
     if (trimmed.isEmpty()) return TagUsageOutcome(catalog, null)
@@ -457,7 +467,7 @@ fun recordTagUsage(
             pendingCount = 0,
             avgIntervalMs = null,
         )
-        TagPool.Pending -> advancePending(existing, triggerAt, nowMillis)
+        TagPool.Pending -> advancePending(existing, triggerAt, nowMillis, recentTriggers)
     }
     if (updated == existing) {
         return TagUsageOutcome(catalog = catalog, canonicalName = existing.name)
@@ -569,7 +579,19 @@ fun addManualTag(
     )
 }
 
-private fun advancePending(existing: TagWord, triggerAt: Long, nowMillis: Long): TagWord {
+private fun advancePending(
+    existing: TagWord,
+    triggerAt: Long,
+    nowMillis: Long,
+    recentTriggers: Collection<Long> = emptyList(),
+): TagWord {
+    if (recentTriggers.isNotEmpty()) {
+        for (seenAt in recentTriggers) {
+            if (seenAt > 0L && kotlin.math.abs(triggerAt - seenAt) < TAG_PENDING_DEBOUNCE_MS) {
+                return existing
+            }
+        }
+    }
     val count = existing.pendingCount.coerceAtLeast(1)
     if (existing.lastUsedAt <= 0L) {
         val nextCount = count + 1

@@ -1,5 +1,6 @@
 package com.ainscel.ainsmail.data.classify
 
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TokenUsage
@@ -7,7 +8,10 @@ import com.ainscel.ainsmail.model.TokenUsageStats
 import com.ainscel.ainsmail.security.SecretStore
 import java.io.IOException
 import java.time.ZoneOffset
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -125,10 +129,45 @@ class DeepSeekClassifierTest {
             }.classify(sampleInput),
         )
         assertEquals(
+            ClassificationResult.Retryable(RetryableKind.InvalidOutput, "http_400"),
+            classifierWith { ClassifierHttpResponse(400, """{"error":{"message":"unsupported thinking param"}}""") }.classify(sampleInput),
+        )
+        assertEquals(
             ClassificationResult.Retryable(RetryableKind.TransportOrServer, "IOException"),
             classifierWith { throw IOException("network down $secretKey") }.classify(sampleInput),
         )
+        assertEquals(5L * 60L * 1000L, DeepSeekClient.parseRetryAfterMs(Long.MAX_VALUE.toString()))
         assertTrue(logs.none { it.contains(secretKey) })
+    }
+
+    @Test
+    fun rethrowsCancellationWhenCoroutineCancelledDuringIoError() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        val client = DeepSeekClient(
+            configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+            io = Dispatchers.Default,
+            httpPost = { _, _, _ ->
+                started.complete(Unit)
+                try {
+                    proceed.await()
+                } catch (_: CancellationException) {
+                    // 模拟底层 socket.disconnect() 在取消瞬间抛出 IOException。
+                    throw IOException("Socket closed")
+                }
+                error("unreachable")
+            },
+            logWarn = {},
+        )
+        var gotResult: DeepSeekCallResult? = null
+        val job = launch {
+            gotResult = client.completeJson("sys", "usr")
+        }
+        started.await()
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(null, gotResult)
     }
 
     @Test

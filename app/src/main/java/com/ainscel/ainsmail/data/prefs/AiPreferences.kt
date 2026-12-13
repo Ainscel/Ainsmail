@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class AiPreferences(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    private val collectionLock = Any()
     private val usageLock = Any()
 
     private val concurrencyFlow = MutableStateFlow(loadConcurrency())
@@ -53,39 +54,45 @@ class AiPreferences(context: Context) {
 
     /** 切换待定标签收集的独立开关，保留当前选中的方案 A 或方案 B。 */
     fun setTagCollectionEnabled(enabled: Boolean, currentActiveAndPendingCount: Int? = null) {
-        val current = collectionFlow.value
-        val next = current.copy(enabled = enabled)
-        val armAutoClose = enabled &&
-            next.scheme == TagCollectionScheme.AggressivePerMail &&
-            (currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD)
-        persistCollection(next, armAutoClose)
+        synchronized(collectionLock) {
+            val current = collectionFlow.value
+            val next = current.copy(enabled = enabled)
+            val armAutoClose = enabled &&
+                next.scheme == TagCollectionScheme.AggressivePerMail &&
+                (currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD)
+            persistCollectionUnlocked(next, armAutoClose)
+        }
     }
 
     /** 切换方案 A / 方案 B（仅二者互斥，不改变当前开关状态）。 */
     fun setTagCollectionScheme(scheme: TagCollectionScheme, currentActiveAndPendingCount: Int? = null) {
-        val current = collectionFlow.value
-        if (current.scheme == scheme) return
-        val next = current.copy(scheme = scheme)
-        val armAutoClose = next.enabled &&
-            scheme == TagCollectionScheme.AggressivePerMail &&
-            (currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD)
-        persistCollection(next, armAutoClose)
+        synchronized(collectionLock) {
+            val current = collectionFlow.value
+            if (current.scheme == scheme) return
+            val next = current.copy(scheme = scheme)
+            val armAutoClose = next.enabled &&
+                scheme == TagCollectionScheme.AggressivePerMail &&
+                (currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD)
+            persistCollectionUnlocked(next, armAutoClose)
+        }
     }
 
     /** 方案 A 开启且处于自动托管态，当活跃+待定词数达到阈值时自动关闭开关（保留方案 A 选中态）。 */
-    fun maybeAutoCloseModeA(catalog: TagCatalog): Boolean {
+    fun maybeAutoCloseModeA(catalog: TagCatalog): Boolean = synchronized(collectionLock) {
         val current = collectionFlow.value
         if (!current.isAggressiveActive || !autoCloseModeAArmed) return false
         if (activeAndPendingTagCount(catalog) < AI_MODE_A_AUTO_CLOSE_THRESHOLD) return false
-        persistCollection(current.copy(enabled = false), armAutoClose = false)
-        return true
+        persistCollectionUnlocked(current.copy(enabled = false), armAutoClose = false)
+        true
     }
 
     /** 方案 B 批量归纳完成后自动关闭收集开关并解除常规分类暂停（保留方案 B 选中态）。 */
     fun completeBatchBootstrap() {
-        val current = collectionFlow.value
-        if (!current.isBootstrapPaused) return
-        persistCollection(current.copy(enabled = false), armAutoClose = false)
+        synchronized(collectionLock) {
+            val current = collectionFlow.value
+            if (!current.isBootstrapPaused) return
+            persistCollectionUnlocked(current.copy(enabled = false), armAutoClose = false)
+        }
     }
 
     fun recordTokenUsage(usage: TokenUsage) {
@@ -117,7 +124,7 @@ class AiPreferences(context: Context) {
         }
     }
 
-    private fun persistCollection(config: TagCollectionConfig, armAutoClose: Boolean) {
+    private fun persistCollectionUnlocked(config: TagCollectionConfig, armAutoClose: Boolean) {
         autoCloseModeAArmed = armAutoClose
         prefs.edit()
             .putBoolean(KEY_COLLECTION_ENABLED, config.enabled)

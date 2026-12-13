@@ -104,7 +104,13 @@ fun buildClassificationPrompt(
     val user = buildString {
         append(formatTagPoolsSection(input.catalog))
         appendLine()
-        appendLine("请按上述规则先判类，再给出 0～3 个标签。")
+        val locked = input.lockedType
+        if (locked != null) {
+            val label = TYPE_TO_LABEL.getValue(locked)
+            appendLine("这封邮件的分类已锁定为「$label」。请保持 type 为「$label」，并优先从「$label」分类的标签池选词或提炼 0～3 个标签。")
+        } else {
+            appendLine("请按上述规则先判类，再给出 0～3 个标签。")
+        }
         appendLine()
         appendLine(EMAIL_START_BOUNDARY)
         appendLine("发件人：${neutralizeBoundary(formatSender(input.fromName, input.fromAddress))}")
@@ -155,8 +161,8 @@ fun buildBatchBootstrapPrompt(
         appendLine(EMAIL_START_BOUNDARY)
         samples.forEachIndexed { index, mail ->
             val sender = neutralizeBoundary(formatSender(mail.fromName, mail.fromAddress))
-            val subject = neutralizeBoundary(mail.subject.trim().take(120))
-            val preview = neutralizeBoundary(mail.preview.trim().take(100))
+            val subject = neutralizeBoundary(safeTakeChars(mail.subject.trim(), 120))
+            val preview = neutralizeBoundary(safeTakeChars(mail.preview.trim(), 100))
             append("${index + 1}. 发件人:$sender | 主题:$subject")
             if (preview.isNotEmpty()) append(" | 摘要:$preview")
             appendLine()
@@ -243,11 +249,18 @@ internal fun truncateMarkdown(
 ): String {
     val trimmed = markdown.trim()
     if (trimmed.length <= maxChars) return trimmed
+    return safeTakeChars(trimmed, maxChars).trimEnd() + TRUNCATED_SUFFIX
+}
+
+/** 代理项安全截取前 [maxChars] 个 UTF-16 字符，避免把 emoji 截断成孤立高代理项。 */
+internal fun safeTakeChars(text: String, maxChars: Int): String {
+    if (maxChars <= 0) return ""
+    if (text.length <= maxChars) return text
     var cut = maxChars
-    if (cut > 0 && trimmed[cut - 1].isHighSurrogate()) {
+    if (cut > 0 && text[cut - 1].isHighSurrogate()) {
         cut--
     }
-    return trimmed.substring(0, cut).trimEnd() + TRUNCATED_SUFFIX
+    return text.substring(0, cut)
 }
 
 private fun formatSender(name: String, address: String): String {
@@ -274,10 +287,7 @@ private fun neutralizeBoundary(text: String): String {
  * - `tags` 允许省略或空数组；若提供则必须是字符串数组，清洗后去重并最多取前 3 个。
  */
 fun parseClassificationContent(rawContent: String): ClassificationResult.Ok? {
-    val cleaned = stripCodeFence(rawContent)
-    if (cleaned.isEmpty()) return null
-    val root = runCatching { responseJson.parseToJsonElement(cleaned) }.getOrNull() as? JsonObject
-        ?: return null
+    val root = parseJsonObject(rawContent) ?: return null
     val typePrimitive = root["type"] as? JsonPrimitive ?: return null
     if (!typePrimitive.isString) return null
     val mailType = LABEL_TO_TYPE[typePrimitive.content.trim()] ?: return null
@@ -285,20 +295,7 @@ fun parseClassificationContent(rawContent: String): ClassificationResult.Ok? {
     val tagsElement = root["tags"]
     val tags = when (tagsElement) {
         null, JsonNull -> emptyList()
-        is JsonArray -> {
-            val seen = HashSet<String>(MAIL_TAG_LIMIT * 2)
-            val result = ArrayList<String>(MAIL_TAG_LIMIT)
-            for (item in tagsElement) {
-                val primitive = item as? JsonPrimitive ?: return null
-                if (!primitive.isString) return null
-                val name = sanitizeTagName(primitive.content)
-                val key = normalizeTagKey(name)
-                if (key.isEmpty() || !seen.add(key)) continue
-                result.add(name)
-                if (result.size >= MAIL_TAG_LIMIT) break
-            }
-            result
-        }
+        is JsonArray -> parseDistinctTagArray(tagsElement, MAIL_TAG_LIMIT, HashSet(MAIL_TAG_LIMIT * 2)) ?: return null
         else -> return null
     }
     return ClassificationResult.Ok(type = mailType, tags = tags)
@@ -306,10 +303,7 @@ fun parseClassificationContent(rawContent: String): ClassificationResult.Ok? {
 
 /** 解析方案 B 批量归纳输出的按类型候选待定标签。 */
 fun parseBatchBootstrapContent(rawContent: String): Map<MailType, List<String>>? {
-    val cleaned = stripCodeFence(rawContent)
-    if (cleaned.isEmpty()) return null
-    val root = runCatching { responseJson.parseToJsonElement(cleaned) }.getOrNull() as? JsonObject
-        ?: return null
+    val root = parseJsonObject(rawContent) ?: return null
     val result = LinkedHashMap<MailType, List<String>>()
     val globalSeen = HashSet<String>()
     var matchedAnyKey = false
@@ -321,27 +315,14 @@ fun parseBatchBootstrapContent(rawContent: String): Map<MailType, List<String>>?
             continue
         }
         val array = element as? JsonArray ?: return null
-        val tags = ArrayList<String>()
-        for (item in array) {
-            val primitive = item as? JsonPrimitive ?: return null
-            if (!primitive.isString) return null
-            val name = sanitizeTagName(primitive.content)
-            val key = normalizeTagKey(name)
-            if (key.isEmpty() || !globalSeen.add(key)) continue
-            tags.add(name)
-            if (tags.size >= BOOTSTRAP_MAX_TAGS_PER_TYPE) break
-        }
-        result[type] = tags
+        result[type] = parseDistinctTagArray(array, BOOTSTRAP_MAX_TAGS_PER_TYPE, globalSeen) ?: return null
     }
     return if (matchedAnyKey) result else null
 }
 
 /** 解析 AI 智能整理标签池输出的近义词合并列表。 */
 fun parseTagPoolMergeContent(rawContent: String): List<TagMergeGroup>? {
-    val cleaned = stripCodeFence(rawContent)
-    if (cleaned.isEmpty()) return null
-    val root = runCatching { responseJson.parseToJsonElement(cleaned) }.getOrNull() as? JsonObject
-        ?: return null
+    val root = parseJsonObject(rawContent) ?: return null
     val mergesElement = root["merges"] ?: return null
     if (mergesElement is JsonNull) return emptyList()
     val merges = mergesElement as? JsonArray ?: return null
@@ -364,6 +345,30 @@ fun parseTagPoolMergeContent(rawContent: String): List<TagMergeGroup>? {
         }
     }
     return groups
+}
+
+private fun parseJsonObject(rawContent: String): JsonObject? {
+    val cleaned = stripCodeFence(rawContent)
+    if (cleaned.isEmpty()) return null
+    return runCatching { responseJson.parseToJsonElement(cleaned) }.getOrNull() as? JsonObject
+}
+
+private fun parseDistinctTagArray(
+    array: JsonArray,
+    maxItems: Int,
+    seenKeys: MutableSet<String>,
+): List<String>? {
+    val result = ArrayList<String>(minOf(array.size, maxItems))
+    for (item in array) {
+        val primitive = item as? JsonPrimitive ?: return null
+        if (!primitive.isString) return null
+        val name = sanitizeTagName(primitive.content)
+        val key = normalizeTagKey(name)
+        if (key.isEmpty() || !seenKeys.add(key)) continue
+        result.add(name)
+        if (result.size >= maxItems) break
+    }
+    return result
 }
 
 private fun stripCodeFence(raw: String): String {

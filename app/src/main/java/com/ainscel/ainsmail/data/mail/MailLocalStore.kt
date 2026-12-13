@@ -91,8 +91,7 @@ class MailLocalStore(
     suspend fun ensureTagCatalogSeededAndSweep(nowMillis: Long = System.currentTimeMillis()) =
         writes.withLock {
             withContext(io) {
-                val starter = starterTagWords(nowMillis).map { it.toEntity() }
-                dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starter)
+                ensureSeededUnlocked(nowMillis)
                 sweepUnlocked(nowMillis)
                 lastSweptAt = nowMillis
             }
@@ -140,7 +139,7 @@ class MailLocalStore(
                 val targets = rows.map { row ->
                     TagTargetInput(
                         id = row.id,
-                        type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() },
+                        type = row.parsedMailType(),
                         tagNames = decodeTagNames(row.tagNamesCsv),
                     )
                 }
@@ -171,7 +170,7 @@ class MailLocalStore(
         nowMillis: Long = System.currentTimeMillis(),
     ): ManualTagAddOutcome = writes.withLock {
         withContext(io) {
-            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            ensureSeededUnlocked(nowMillis)
             val catalog = loadCatalogUnlocked()
             val outcome = addManualTag(catalog, rawName, type, pool, nowMillis)
             if (outcome is ManualTagAddOutcome.Added) {
@@ -196,7 +195,27 @@ class MailLocalStore(
                     }
                 }
                 dao.deleteTagAndStripFromMails(key, updates)
+                recentTagTriggers.remove(key)
                 true
+            }
+        }
+    }
+
+    private suspend fun ensureSeededUnlocked(nowMillis: Long) {
+        dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+    }
+
+    private fun recordRecentTriggersUnlocked(tags: List<String>, triggerAt: Long) {
+        if (triggerAt <= 0L) return
+        for (tag in tags) {
+            val key = normalizeTagKey(tag)
+            if (key.isEmpty()) continue
+            val deque = recentTagTriggers.getOrPut(key) { ArrayDeque() }
+            if (triggerAt !in deque) {
+                deque.addLast(triggerAt)
+                while (deque.size > MAX_RECENT_TRIGGERS_PER_TAG) {
+                    deque.removeFirst()
+                }
             }
         }
     }
@@ -341,13 +360,13 @@ class MailLocalStore(
         }
     }
 
-    /** 方案 A 补打标：查询最近 N 封收件箱中已分类但尚无任何标签且正文已洗好的邮件。 */
+    /** 方案 A 补打标：查询最近 N 封收件箱中已分类但尚无任何标签且正文已洗好的邮件（按时间正序推进去抖）。 */
     suspend fun untaggedClassifiedInboxMails(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> = withContext(io) {
         dao.untaggedClassifiedInboxHeaders(
             inboxFolder = RemoteFolder.Inbox.name,
             windowLimit = windowLimit.coerceAtLeast(1),
         ).mapNotNull { row ->
-            val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() } ?: return@mapNotNull null
+            val type = row.parsedMailType() ?: return@mapNotNull null
             row.toClassifiableMail() to type
         }
     }
@@ -365,9 +384,8 @@ class MailLocalStore(
                 if (row.locallyDeleted || row.remoteFolder != RemoteFolder.Inbox.name || row.tagNamesCsv.isNotBlank()) {
                     return@withContext false
                 }
-                val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
-                    ?: return@withContext false
-                dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+                val type = row.parsedMailType() ?: return@withContext false
+                ensureSeededUnlocked(nowMillis)
                 val catalog = loadCatalogUnlocked()
                 val plan = planModelClassification(
                     catalog = catalog,
@@ -376,29 +394,34 @@ class MailLocalStore(
                     rawTags = rawTags,
                     mailTimeMillis = row.timeMillis,
                     nowMillis = nowMillis,
+                    recentTriggersByKey = recentTagTriggers,
                 )
                 if (plan.finalTags.isEmpty()) return@withContext false
-                dao.commitBackfillTags(
+                val committed = dao.commitBackfillTags(
                     id = id,
                     tagNamesCsv = encodeTagNames(plan.finalTags),
                     tagWords = plan.changedWords.map { it.toEntity() },
                 )
+                if (committed) {
+                    recordRecentTriggersUnlocked(plan.finalTags, if (row.timeMillis > 0L) row.timeMillis else nowMillis)
+                }
+                committed
             }
         }
     }
 
-    /** 最新邮件重新整理标签：查询最近 N 封收件箱中已分类且正文已洗好的邮件（含已有标签与无标签）。 */
+    /** 最新邮件重新整理标签：查询最近 N 封收件箱中已分类且正文已洗好的邮件（按时间正序推进去抖）。 */
     suspend fun classifiedInboxMailsInWindow(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> = withContext(io) {
         dao.classifiedInboxHeadersInWindow(
             inboxFolder = RemoteFolder.Inbox.name,
             windowLimit = windowLimit.coerceAtLeast(1),
         ).mapNotNull { row ->
-            val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() } ?: return@mapNotNull null
+            val type = row.parsedMailType() ?: return@mapNotNull null
             row.toClassifiableMail() to type
         }
     }
 
-    /** 最新邮件重新整理标签落库：保留原分类不变，按最新词池替换标签列并仅对新增标签刷新词池。 */
+    /** 最新邮件重新整理标签落库：保留原分类不变，按最新词池替换标签列；无任何变更时跳过写库并返回 false。 */
     suspend fun commitRetagMail(
         id: String,
         rawTags: List<String>,
@@ -409,9 +432,8 @@ class MailLocalStore(
             if (row.locallyDeleted || row.remoteFolder != RemoteFolder.Inbox.name) {
                 return@withContext false
             }
-            val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
-                ?: return@withContext false
-            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            val type = row.parsedMailType() ?: return@withContext false
+            ensureSeededUnlocked(nowMillis)
             val catalog = loadCatalogUnlocked()
             val existingTags = decodeTagNames(row.tagNamesCsv)
             val plan = planMailRetag(
@@ -421,12 +443,23 @@ class MailLocalStore(
                 rawTags = rawTags,
                 mailTimeMillis = row.timeMillis,
                 nowMillis = nowMillis,
+                recentTriggersByKey = recentTagTriggers,
             )
-            dao.commitRetagMail(
+            val nextCsv = encodeTagNames(plan.finalTags)
+            if (nextCsv == row.tagNamesCsv && plan.changedWords.isEmpty()) {
+                return@withContext false
+            }
+            val committed = dao.commitRetagMail(
                 id = id,
-                tagNamesCsv = encodeTagNames(plan.finalTags),
+                tagNamesCsv = nextCsv,
                 tagWords = plan.changedWords.map { it.toEntity() },
             )
+            if (committed) {
+                val existingKeys = existingTags.mapTo(HashSet()) { normalizeTagKey(it) }
+                val newlyApplied = plan.finalTags.filter { normalizeTagKey(it) !in existingKeys }
+                recordRecentTriggersUnlocked(newlyApplied, if (row.timeMillis > 0L) row.timeMillis else nowMillis)
+            }
+            committed
         }
     }
 
@@ -436,7 +469,7 @@ class MailLocalStore(
         nowMillis: Long = System.currentTimeMillis(),
     ): List<TagWord> = writes.withLock {
         withContext(io) {
-            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            ensureSeededUnlocked(nowMillis)
             val catalog = loadCatalogUnlocked()
             val created = planDiscoveredPendingTags(catalog, discoveredByType, nowMillis)
             if (created.isNotEmpty()) {
@@ -466,6 +499,9 @@ class MailLocalStore(
                 deletes = plan.deletedKeys,
                 mailTagUpdates = mailUpdates,
             )
+            for (deletedKey in plan.deletedKeys) {
+                recentTagTriggers.remove(deletedKey)
+            }
             plan.appliedMerges
         }
     }
@@ -496,7 +532,7 @@ class MailLocalStore(
             if (!row.isEligibleForAutoClassification() || MailSyncGate.isDropped(row.accountId)) {
                 return@withContext false
             }
-            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            ensureSeededUnlocked(nowMillis)
             val catalog = loadCatalogUnlocked()
             val plan = planModelClassification(
                 catalog = catalog,
@@ -505,8 +541,9 @@ class MailLocalStore(
                 rawTags = rawTags,
                 mailTimeMillis = row.timeMillis,
                 nowMillis = nowMillis,
+                recentTriggersByKey = recentTagTriggers,
             )
-            dao.commitModelClassification(
+            val committed = dao.commitModelClassification(
                 id = id,
                 typeName = type.name,
                 tagNamesCsv = encodeTagNames(plan.finalTags),
@@ -514,6 +551,10 @@ class MailLocalStore(
                 expectedState = CLASSIFICATION_NONE,
                 tagWords = plan.changedWords.map { it.toEntity() },
             )
+            if (committed) {
+                recordRecentTriggersUnlocked(plan.finalTags, if (row.timeMillis > 0L) row.timeMillis else nowMillis)
+            }
+            committed
         }
     }
 
@@ -649,9 +690,11 @@ class MailLocalStore(
         const val TAG = "AinsmailSync"
         const val META_TAGS_SEEDED = "tag_catalog_seeded"
         const val SWEEP_THROTTLE_MS = 5L * 60L * 1000L
+        const val MAX_RECENT_TRIGGERS_PER_TAG = 16
         val writes = Mutex()
         var lastSweptAt = 0L
         val early = HashMap<String, EarlyLocal>()
+        val recentTagTriggers = HashMap<String, ArrayDeque<Long>>()
         val headersSignal = MutableSharedFlow<Unit>(
             extraBufferCapacity = 1,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -669,6 +712,9 @@ private data class EarlyLocal(
     val locallyDeleted: Boolean,
     val seenPending: Boolean,
 )
+
+private fun MailHeaderEntity.parsedMailType(): MailType? =
+    typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
 
 private fun MailHeaderEntity.isEligibleForAutoClassification(): Boolean =
     remoteFolder == RemoteFolder.Inbox.name &&

@@ -30,7 +30,6 @@ import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.data.prefs.AiPreferences
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
-import com.ainscel.ainsmail.model.TokenUsageStats
 import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.SecretStore
 import com.ainscel.ainsmail.ui.shell.SplitFullscreenButton
@@ -76,21 +75,12 @@ fun SettingsSectionPane(
             )
         }
         SettingsSection.Secrets -> {
-            val model = viewModel<SecretsViewModel>(factory = SecretsViewModel.factory(secrets))
-            val concurrency by aiPrefs.concurrency.collectAsState()
-            val autoClassifyLimit by aiPrefs.autoClassifyLimit.collectAsState()
-            val tokenUsage by aiPrefs.tokenUsage.collectAsState()
+            val model = viewModel<SecretsViewModel>(factory = SecretsViewModel.factory(secrets, aiPrefs))
             SecretsSettings(
                 state = model.state,
                 onEdit = model::onEdit,
                 claimSaved = model::claimSavedTick,
                 claimError = model::claimErrorTick,
-                concurrency = concurrency,
-                onConcurrencyChange = aiPrefs::setConcurrency,
-                autoClassifyLimit = autoClassifyLimit,
-                onAutoClassifyLimitChange = aiPrefs::setAutoClassifyLimit,
-                tokenUsage = tokenUsage,
-                onResetTokenUsage = aiPrefs::resetTokenUsage,
                 title = title,
                 onBack = onBack,
                 modifier = modifier,
@@ -169,12 +159,6 @@ private fun SecretsSettings(
     onEdit: (SecretsEdit) -> Unit,
     claimSaved: (Long) -> Boolean,
     claimError: (Long) -> Boolean,
-    concurrency: Int,
-    onConcurrencyChange: (Int) -> Unit,
-    autoClassifyLimit: Int,
-    onAutoClassifyLimitChange: (Int) -> Unit,
-    tokenUsage: TokenUsageStats,
-    onResetTokenUsage: () -> Unit,
     title: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -217,12 +201,12 @@ private fun SecretsSettings(
                     Text(stringResource(R.string.settings_save))
                 }
                 DeepSeekTuningAndUsage(
-                    concurrency = concurrency,
-                    onConcurrencyChange = onConcurrencyChange,
-                    autoClassifyLimit = autoClassifyLimit,
-                    onAutoClassifyLimitChange = onAutoClassifyLimitChange,
-                    tokenUsage = tokenUsage,
-                    onResetTokenUsage = onResetTokenUsage,
+                    concurrency = state.concurrency,
+                    onConcurrencyChange = { onEdit(SecretsEdit.Concurrency(it)) },
+                    autoClassifyLimit = state.autoClassifyLimit,
+                    onAutoClassifyLimitChange = { onEdit(SecretsEdit.AutoClassifyLimit(it)) },
+                    tokenUsage = state.tokenUsage,
+                    onResetTokenUsage = { onEdit(SecretsEdit.ResetTokenUsage) },
                 )
             }
             SnackbarHost(

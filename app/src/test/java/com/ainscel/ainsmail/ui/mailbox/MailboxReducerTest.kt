@@ -1,7 +1,9 @@
 package com.ainscel.ainsmail.ui.mailbox
 
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
+import com.ainscel.ainsmail.model.effectiveBatchTagLimit
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.ReadFilter
 import com.ainscel.ainsmail.model.RemoteFolder
@@ -490,19 +492,19 @@ class MailboxReducerTest {
 
         val halted = reduce(
             session,
-            MailboxIntent.ReportClassificationHalted(ClassificationHaltKind.InsufficientBalance),
+            MailboxIntent.ReportClassificationHalted(HaltReason.InsufficientBalance),
             noticeId = 99L,
         ).session
         assertEquals(
-            Notice.ClassificationHalted(99L, ClassificationHaltKind.InsufficientBalance),
+            Notice.ClassificationHalted(99L, HaltReason.InsufficientBalance),
             halted.notice,
         )
 
         val windowed = project(
             session = session(
+                mail("old3", type = null, timeMillis = 100L),
                 mail("n1", type = null, timeMillis = 300L),
                 mail("n2", type = null, timeMillis = 200L),
-                mail("old3", type = null, timeMillis = 100L),
             ),
             now = 0L,
             showClassifyingEnabled = true,
@@ -511,6 +513,13 @@ class MailboxReducerTest {
         assertTrue(windowed.getValue("n1").showClassifying)
         assertTrue(windowed.getValue("n2").showClassifying)
         assertFalse(windowed.getValue("old3").showClassifying)
+
+        // 批量工具样本上限：全部(0) 与 100 统一收敛到 60，不倒挂。
+        assertEquals(20, effectiveBatchTagLimit(20))
+        assertEquals(30, effectiveBatchTagLimit(30))
+        assertEquals(50, effectiveBatchTagLimit(50))
+        assertEquals(60, effectiveBatchTagLimit(100))
+        assertEquals(60, effectiveBatchTagLimit(0))
     }
 
     @Test

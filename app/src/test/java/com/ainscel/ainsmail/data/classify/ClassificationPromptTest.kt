@@ -158,4 +158,34 @@ class ClassificationPromptTest {
         assertEquals(emptyList<TagMergeGroup>(), parseTagPoolMergeContent("""{"merges":[]}"""))
         assertNull(parseTagPoolMergeContent("""{"merges":"bad"}"""))
     }
+
+    @Test
+    fun lockedTypePreservesSystemPrefixCacheAndBootstrapTruncatesSurrogatesSafely() {
+        val baseInput = ClassificationInput(
+            fromName = "Steam",
+            fromAddress = "noreply@steam.com",
+            toCsv = "",
+            ccCsv = "",
+            subject = "特惠",
+            timeMillis = 0L,
+            markdown = "内容",
+            catalog = TagCatalog(emptyList()),
+        )
+        val normalPrompt = buildClassificationPrompt(baseInput, zone = ZoneOffset.UTC)
+        val lockedPrompt = buildClassificationPrompt(
+            baseInput.copy(lockedType = MailType.Important),
+            zone = ZoneOffset.UTC,
+        )
+        assertEquals(normalPrompt.system, lockedPrompt.system)
+        assertTrue(lockedPrompt.user.contains("这封邮件的分类已锁定为「重点」"))
+
+        val emoji = "\uD83D\uDE80"
+        val longSubject = "甲".repeat(119) + emoji + "尾"
+        val longPreview = "乙".repeat(99) + emoji + "尾"
+        val bootstrap = buildBatchBootstrapPrompt(
+            catalog = TagCatalog(emptyList()),
+            samples = listOf(BootstrapMailSample("发件人", "a@b.com", longSubject, longPreview)),
+        )
+        assertFalse(bootstrap.user.any { it.isHighSurrogate() })
+    }
 }

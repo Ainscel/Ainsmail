@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ainscel.ainsmail.model.AI_AUTO_CLASSIFY_LIMIT_DEFAULT
 import com.ainscel.ainsmail.model.AppliedTagMerge
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.ManualTagAddOutcome
 import com.ainscel.ainsmail.model.TagCatalog
@@ -17,6 +18,7 @@ import com.ainscel.ainsmail.model.TagCollectionConfig
 import com.ainscel.ainsmail.model.TagCollectionScheme
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
+import com.ainscel.ainsmail.model.effectiveBatchTagLimit
 import com.ainscel.ainsmail.ui.ShownTick
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -28,8 +30,16 @@ import kotlinx.coroutines.launch
 @Immutable
 sealed interface TagAiOutcome {
     data class Bootstrapped(val addedNames: List<String>) : TagAiOutcome
-    data class Backfilled(val taggedCount: Int, val scannedCount: Int) : TagAiOutcome
-    data class Retagged(val updatedCount: Int, val scannedCount: Int) : TagAiOutcome
+    data class Backfilled(
+        val taggedCount: Int,
+        val scannedCount: Int,
+        val haltReason: HaltReason? = null,
+    ) : TagAiOutcome
+    data class Retagged(
+        val updatedCount: Int,
+        val scannedCount: Int,
+        val haltReason: HaltReason? = null,
+    ) : TagAiOutcome
     data class Organized(val merges: List<AppliedTagMerge>) : TagAiOutcome
     data object NothingToProcess : TagAiOutcome
     data object MissingApiKey : TagAiOutcome
@@ -141,7 +151,7 @@ class TagSettingsViewModel(
         }
         viewModelScope.launch {
             port.observeSampleLimit().collect { limit ->
-                val effective = if (limit > 0) limit.coerceAtMost(60) else 50
+                val effective = effectiveBatchTagLimit(limit)
                 if (state.effectiveSampleLimit != effective) {
                     state = state.copy(effectiveSampleLimit = effective)
                 }
@@ -211,7 +221,7 @@ class TagSettingsViewModel(
     }
 
     fun openAddDialog(pool: TagPool) {
-        if (pool == TagPool.Stale) return
+        if (pool == TagPool.Stale || state.activeBusyAction != null) return
         state = state.copy(addingPool = pool, addError = null)
     }
 
@@ -231,7 +241,7 @@ class TagSettingsViewModel(
     }
 
     fun addWord(rawName: String) {
-        if (state.saving) return
+        if (state.saving || state.activeBusyAction != null) return
         val pool = state.addingPool ?: return
         val type = state.selectedType
         state = state.copy(saving = true, addError = null)
@@ -278,7 +288,7 @@ class TagSettingsViewModel(
     }
 
     fun deleteWord(wordName: String) {
-        if (state.saving) return
+        if (state.saving || state.activeBusyAction != null) return
         state = state.copy(saving = true)
         viewModelScope.launch {
             try {

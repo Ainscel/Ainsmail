@@ -2,6 +2,7 @@ package com.ainscel.ainsmail.ui.mailbox
 
 import androidx.compose.runtime.Immutable
 import com.ainscel.ainsmail.model.Account
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
@@ -144,7 +145,7 @@ sealed interface MailboxIntent {
     data class ReportNeedsReauth(val accountId: String) : MailboxIntent
     data class ClearReauth(val accountId: String) : MailboxIntent
     data object ReportSyncFailed : MailboxIntent
-    data class ReportClassificationHalted(val kind: ClassificationHaltKind) : MailboxIntent
+    data class ReportClassificationHalted(val reason: HaltReason) : MailboxIntent
 }
 
 enum class AddTagResult {

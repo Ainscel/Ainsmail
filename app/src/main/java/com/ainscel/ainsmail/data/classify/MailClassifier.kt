@@ -1,5 +1,6 @@
 package com.ainscel.ainsmail.data.classify
 
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
 
@@ -36,21 +37,9 @@ data class ClassificationInput(
     val catalog: TagCatalog,
     /** 为真时启用方案 A「积极收集待定标签」提示词，鼓励对非垃圾邮件主动提炼新短词。 */
     val aggressiveTagging: Boolean = false,
+    /** 非空时锁定邮件原分类（用于补打无标签/重新整理标签），仅围绕该分类词池生成标签。 */
+    val lockedType: MailType? = null,
 )
-
-enum class HaltReason {
-    /** 未填写密钥。不弹错误提示，列表静默不显示「分类中」。 */
-    MissingApiKey,
-
-    /** 401/403 密钥无效或无权限。 */
-    AuthInvalid,
-
-    /** 402 余额不足。 */
-    InsufficientBalance,
-
-    /** 模型名不存在或不可用。 */
-    BadModel,
-}
 
 enum class RetryableKind {
     /** 网络错误、超时、429 限流或 5xx 服务端异常，触发全局退避。 */

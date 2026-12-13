@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.model.AccountBadgeStyle
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
@@ -59,7 +60,7 @@ data class MailClassifyState(
 class MailClassifyPort(
     val state: Flow<MailClassifyState>,
     val attach: (CoroutineScope) -> Unit,
-    val resume: (onHalted: (ClassificationHaltKind) -> Unit) -> Unit,
+    val resume: (onHalted: (HaltReason) -> Unit) -> Unit,
     val setOnline: (Boolean) -> Unit,
     val pause: () -> Unit,
     val stop: () -> Unit,
@@ -458,9 +459,9 @@ class MailboxViewModel(
     private fun resumeClassification() {
         if (showingSamples || !foreground) return
         classifyPort.setOnline(online)
-        classifyPort.resume { kind ->
+        classifyPort.resume { reason ->
             viewModelScope.launch {
-                onIntent(MailboxIntent.ReportClassificationHalted(kind))
+                onIntent(MailboxIntent.ReportClassificationHalted(reason))
             }
         }
     }

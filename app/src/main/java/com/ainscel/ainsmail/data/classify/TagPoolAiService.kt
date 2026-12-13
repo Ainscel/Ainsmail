@@ -1,15 +1,16 @@
 package com.ainscel.ainsmail.data.classify
 
-import com.ainscel.ainsmail.data.mail.MailLocalStore
-import com.ainscel.ainsmail.data.prefs.AiPreferences
+import com.ainscel.ainsmail.model.AI_BATCH_TAG_SAMPLE_CAP
 import com.ainscel.ainsmail.model.AI_CONCURRENCY_DEFAULT
 import com.ainscel.ainsmail.model.AI_CONCURRENCY_MAX
 import com.ainscel.ainsmail.model.AI_CONCURRENCY_MIN
 import com.ainscel.ainsmail.model.AppliedTagMerge
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagMergeGroup
 import com.ainscel.ainsmail.model.TagWord
+import com.ainscel.ainsmail.model.effectiveBatchTagLimit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -33,8 +34,16 @@ import kotlinx.coroutines.withContext
 /** 标签 AI 工具（方案 A 补打标、最新邮件重打标、方案 B 批量归纳、AI 智能整理近义词）执行结果。 */
 sealed interface TagAiActionResult {
     data class Bootstrapped(val addedNames: List<String>) : TagAiActionResult
-    data class Backfilled(val taggedCount: Int, val scannedCount: Int) : TagAiActionResult
-    data class Retagged(val updatedCount: Int, val scannedCount: Int) : TagAiActionResult
+    data class Backfilled(
+        val taggedCount: Int,
+        val scannedCount: Int,
+        val haltReason: HaltReason? = null,
+    ) : TagAiActionResult
+    data class Retagged(
+        val updatedCount: Int,
+        val scannedCount: Int,
+        val haltReason: HaltReason? = null,
+    ) : TagAiActionResult
     data class Organized(val merges: List<AppliedTagMerge>) : TagAiActionResult
     data object NothingToProcess : TagAiActionResult
     data class Failed(val haltReason: HaltReason? = null, val reason: String = "") : TagAiActionResult
@@ -66,16 +75,15 @@ class TagPoolAiService(
     private val store: TagPoolAiStore,
     private val io: CoroutineDispatcher,
     private val concurrencyProvider: () -> Int = { AI_CONCURRENCY_DEFAULT },
-    private val sampleLimitProvider: () -> Int = { DEFAULT_SAMPLE_LIMIT },
+    private val sampleLimitProvider: () -> Int = { AI_BATCH_TAG_SAMPLE_CAP },
     private val aggressiveTaggingProvider: () -> Boolean = { false },
     private val onBootstrapCompleted: () -> Unit = {},
     private val onCatalogMutated: (TagCatalog) -> Unit = {},
+    private val runExclusiveWithPipeline: suspend (suspend () -> TagAiActionResult) -> TagAiActionResult = { it() },
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
-    private val bootstrapMutex = Mutex()
-    private val backfillMutex = Mutex()
-    private val retagMutex = Mutex()
-    private val organizeMutex = Mutex()
+    /** 四项标签 AI 操作共用一把互斥锁，避免近义词整理/批量重打标/归纳并发改库互相覆盖。 */
+    private val actionMutex = Mutex()
 
     private val bootstrapRunningFlow = MutableStateFlow(false)
     val bootstrapRunning: StateFlow<Boolean> = bootstrapRunningFlow.asStateFlow()
@@ -86,7 +94,7 @@ class TagPoolAiService(
     )
     val bootstrapResults: SharedFlow<TagAiActionResult> = bootstrapResultsFlow.asSharedFlow()
 
-    suspend fun bootstrapPendingTags(emitEvent: Boolean = true): TagAiActionResult = bootstrapMutex.withLock {
+    suspend fun bootstrapPendingTags(emitEvent: Boolean = true): TagAiActionResult = actionMutex.withLock {
         bootstrapRunningFlow.value = true
         try {
             val result = withContext(io) {
@@ -116,30 +124,39 @@ class TagPoolAiService(
         }
     }
 
-    suspend fun backfillUntaggedMails(): TagAiActionResult = backfillMutex.withLock {
-        runBatchTagPass(
-            targets = store.untaggedClassifiedInboxMails(effectiveSampleLimit()),
-            aggressiveTagging = true,
-            commit = { id, tags -> tags.isNotEmpty() && store.commitBackfillTags(id, tags, nowMillis()) },
-            buildSuccess = { count, scanned -> TagAiActionResult.Backfilled(count, scanned) },
-        )
+    suspend fun backfillUntaggedMails(): TagAiActionResult = actionMutex.withLock {
+        runExclusiveWithPipeline {
+            runBatchTagPass(
+                loadTargets = { store.untaggedClassifiedInboxMails(effectiveSampleLimit()) },
+                aggressiveTagging = true,
+                commit = { id, tags -> tags.isNotEmpty() && store.commitBackfillTags(id, tags, nowMillis()) },
+                buildSuccess = { count, scanned, haltReason ->
+                    TagAiActionResult.Backfilled(count, scanned, haltReason)
+                },
+            )
+        }
     }
 
-    suspend fun retagRecentMails(): TagAiActionResult = retagMutex.withLock {
-        runBatchTagPass(
-            targets = store.classifiedInboxMailsInWindow(effectiveSampleLimit()),
-            aggressiveTagging = aggressiveTaggingProvider(),
-            commit = { id, tags -> store.commitRetagMail(id, tags, nowMillis()) },
-            buildSuccess = { count, scanned -> TagAiActionResult.Retagged(count, scanned) },
-        )
+    suspend fun retagRecentMails(): TagAiActionResult = actionMutex.withLock {
+        runExclusiveWithPipeline {
+            runBatchTagPass(
+                loadTargets = { store.classifiedInboxMailsInWindow(effectiveSampleLimit()) },
+                aggressiveTagging = aggressiveTaggingProvider(),
+                commit = { id, tags -> store.commitRetagMail(id, tags, nowMillis()) },
+                buildSuccess = { count, scanned, haltReason ->
+                    TagAiActionResult.Retagged(count, scanned, haltReason)
+                },
+            )
+        }
     }
 
     private suspend fun runBatchTagPass(
-        targets: List<Pair<ClassifiableMail, MailType>>,
+        loadTargets: suspend () -> List<Pair<ClassifiableMail, MailType>>,
         aggressiveTagging: Boolean,
         commit: suspend (id: String, tags: List<String>) -> Boolean,
-        buildSuccess: (updatedCount: Int, scannedCount: Int) -> TagAiActionResult,
+        buildSuccess: (updatedCount: Int, scannedCount: Int, haltReason: HaltReason?) -> TagAiActionResult,
     ): TagAiActionResult = withContext(io) {
+        val targets = loadTargets()
         if (targets.isEmpty()) return@withContext TagAiActionResult.NothingToProcess
         val permits = Semaphore(concurrencyProvider().coerceIn(AI_CONCURRENCY_MIN, AI_CONCURRENCY_MAX))
         val updatedCount = AtomicInteger(0)
@@ -147,7 +164,7 @@ class TagPoolAiService(
         val firstError = AtomicReference<String?>(null)
 
         coroutineScope {
-            targets.map { (mail, _) ->
+            targets.map { (mail, mailType) ->
                 async {
                     permits.withPermit {
                         if (halted.get() != null) return@withPermit
@@ -165,6 +182,7 @@ class TagPoolAiService(
                                     markdown = markdown,
                                     catalog = catalog,
                                     aggressiveTagging = aggressiveTagging,
+                                    lockedType = mailType,
                                 ),
                             )
                         } catch (cancelled: CancellationException) {
@@ -197,86 +215,34 @@ class TagPoolAiService(
         when {
             haltReason != null && count == 0 -> TagAiActionResult.Failed(haltReason = haltReason)
             count == 0 && firstError.get() != null -> TagAiActionResult.Failed(reason = firstError.get().orEmpty())
-            else -> buildSuccess(count, targets.size)
+            else -> buildSuccess(count, targets.size, haltReason)
         }
     }
 
-    suspend fun organizeTagPool(): TagAiActionResult = organizeMutex.withLock {
-        withContext(io) {
-            val catalog = store.currentTagCatalog()
-            if (catalog.words.size < 2) return@withContext TagAiActionResult.NothingToProcess
-            val prompts = buildTagPoolOrganizePrompt(catalog)
-            when (val call = client.completeJson(prompts.system, prompts.user, maxTokens = TOOL_MAX_TOKENS)) {
-                is DeepSeekCallResult.Halted -> TagAiActionResult.Failed(haltReason = call.reason)
-                is DeepSeekCallResult.Retryable -> TagAiActionResult.Failed(reason = call.reason)
-                is DeepSeekCallResult.Ok -> {
-                    val groups = parseTagPoolMergeContent(call.content)
-                        ?: return@withContext TagAiActionResult.Failed(reason = "invalid_merge_json")
-                    if (groups.isEmpty()) return@withContext TagAiActionResult.Organized(emptyList())
-                    val applied = store.mergeTagPoolSynonyms(groups, nowMillis())
-                    TagAiActionResult.Organized(applied)
+    suspend fun organizeTagPool(): TagAiActionResult = actionMutex.withLock {
+        runExclusiveWithPipeline {
+            withContext(io) {
+                val catalog = store.currentTagCatalog()
+                if (catalog.words.size < 2) return@withContext TagAiActionResult.NothingToProcess
+                val prompts = buildTagPoolOrganizePrompt(catalog)
+                when (val call = client.completeJson(prompts.system, prompts.user, maxTokens = TOOL_MAX_TOKENS)) {
+                    is DeepSeekCallResult.Halted -> TagAiActionResult.Failed(haltReason = call.reason)
+                    is DeepSeekCallResult.Retryable -> TagAiActionResult.Failed(reason = call.reason)
+                    is DeepSeekCallResult.Ok -> {
+                        val groups = parseTagPoolMergeContent(call.content)
+                            ?: return@withContext TagAiActionResult.Failed(reason = "invalid_merge_json")
+                        if (groups.isEmpty()) return@withContext TagAiActionResult.Organized(emptyList())
+                        val applied = store.mergeTagPoolSynonyms(groups, nowMillis())
+                        TagAiActionResult.Organized(applied)
+                    }
                 }
             }
         }
     }
 
-    private fun effectiveSampleLimit(): Int {
-        val configured = sampleLimitProvider()
-        return if (configured > 0) configured.coerceAtMost(MAX_BATCH_SAMPLES) else DEFAULT_SAMPLE_LIMIT
-    }
+    private fun effectiveSampleLimit(): Int = effectiveBatchTagLimit(sampleLimitProvider())
 
     private companion object {
-        const val TOOL_MAX_TOKENS = 512
-        const val DEFAULT_SAMPLE_LIMIT = 50
-        const val MAX_BATCH_SAMPLES = 60
+        const val TOOL_MAX_TOKENS = 1024
     }
 }
-
-fun MailLocalStore.asTagPoolAiStore(): TagPoolAiStore = object : TagPoolAiStore {
-    override suspend fun currentTagCatalog(): TagCatalog = this@asTagPoolAiStore.currentTagCatalog()
-
-    override suspend fun recentInboxSamples(limit: Int): List<BootstrapMailSample> =
-        this@asTagPoolAiStore.recentInboxSamples(limit)
-
-    override suspend fun untaggedClassifiedInboxMails(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> =
-        this@asTagPoolAiStore.untaggedClassifiedInboxMails(windowLimit)
-
-    override suspend fun classifiedInboxMailsInWindow(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> =
-        this@asTagPoolAiStore.classifiedInboxMailsInWindow(windowLimit)
-
-    override suspend fun readMarkdown(id: String): String? = this@asTagPoolAiStore.readMarkdown(id)
-
-    override suspend fun commitBackfillTags(id: String, rawTags: List<String>, nowMillis: Long): Boolean =
-        this@asTagPoolAiStore.commitBackfillTags(id, rawTags, nowMillis)
-
-    override suspend fun commitRetagMail(id: String, rawTags: List<String>, nowMillis: Long): Boolean =
-        this@asTagPoolAiStore.commitRetagMail(id, rawTags, nowMillis)
-
-    override suspend fun addDiscoveredPendingTags(
-        discoveredByType: Map<MailType, List<String>>,
-        nowMillis: Long,
-    ): List<TagWord> = this@asTagPoolAiStore.addDiscoveredPendingTags(discoveredByType, nowMillis)
-
-    override suspend fun mergeTagPoolSynonyms(
-        groups: List<TagMergeGroup>,
-        nowMillis: Long,
-    ): List<AppliedTagMerge> = this@asTagPoolAiStore.mergeTagPoolSynonyms(groups, nowMillis)
-}
-
-fun createTagPoolAiService(
-    client: DeepSeekClient,
-    classifier: MailClassifier,
-    store: MailLocalStore,
-    aiPrefs: AiPreferences,
-    io: CoroutineDispatcher,
-): TagPoolAiService = TagPoolAiService(
-    client = client,
-    classifier = classifier,
-    store = store.asTagPoolAiStore(),
-    io = io,
-    concurrencyProvider = { aiPrefs.concurrency.value },
-    sampleLimitProvider = { aiPrefs.autoClassifyLimit.value },
-    aggressiveTaggingProvider = { aiPrefs.tagCollection.value.isAggressiveActive },
-    onBootstrapCompleted = aiPrefs::completeBatchBootstrap,
-    onCatalogMutated = { catalog -> aiPrefs.maybeAutoCloseModeA(catalog) },
-)

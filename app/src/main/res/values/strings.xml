@@ -160,6 +160,7 @@
     <string name="settings_tags_ai_bootstrap_empty">归纳完成，近期邮件未发现需要新增的待定标签，已恢复常规分类</string>
     <string name="settings_tags_ai_backfill_done">已为 %1$d / %2$d 封无标签邮件补齐标签</string>
     <string name="settings_tags_ai_retag_done">已为 %1$d / %2$d 封最新邮件重新整理标签</string>
+    <string name="settings_tags_ai_partial_halt">%1$s，随后中断：%2$s</string>
     <string name="settings_tags_ai_organize_clean">标签池很整洁，未发现需要合并的近义词</string>
     <string name="settings_tags_ai_organize_done">已合并 %1$d 组近义词：%2$s</string>
     <string name="settings_tags_ai_no_key">请先在「密钥」中填写 DeepSeek API 密钥</string>

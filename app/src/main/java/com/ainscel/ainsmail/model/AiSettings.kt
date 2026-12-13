@@ -8,8 +8,30 @@ const val AI_CONCURRENCY_DEFAULT = 4
 val AI_AUTO_CLASSIFY_LIMIT_OPTIONS: List<Int> = listOf(20, 30, 50, 100, 0)
 const val AI_AUTO_CLASSIFY_LIMIT_DEFAULT = 30
 
+/** 批量工具（方案 B 归纳、补打无标签、最新邮件重整理）单次最多扫描的收件箱封数上限。 */
+const val AI_BATCH_TAG_SAMPLE_CAP = 60
+
+/** 根据自动分类上限计算批量标签工具的实际样本数：「全部（0）」与「100」统一收敛到 [AI_BATCH_TAG_SAMPLE_CAP]。 */
+fun effectiveBatchTagLimit(autoClassifyLimit: Int): Int =
+    if (autoClassifyLimit > 0) autoClassifyLimit.coerceAtMost(AI_BATCH_TAG_SAMPLE_CAP) else AI_BATCH_TAG_SAMPLE_CAP
+
 /** 方案 A 活跃+待定词总量达到此阈值后自动切回关闭态。 */
 const val AI_MODE_A_AUTO_CLOSE_THRESHOLD = 15
+
+/** 模型服务不可继续自动运行的终止原因（领域枚举，供数据层与界面层共用）。 */
+enum class HaltReason {
+    /** 未填写密钥。不弹错误提示，列表静默不显示「分类中」。 */
+    MissingApiKey,
+
+    /** 401/403 密钥无效或无权限。 */
+    AuthInvalid,
+
+    /** 402 余额不足。 */
+    InsufficientBalance,
+
+    /** 模型名不存在或不可用。 */
+    BadModel,
+}
 
 /** 待定标签收集方案（方案 A 与方案 B 互斥）。 */
 enum class TagCollectionScheme {

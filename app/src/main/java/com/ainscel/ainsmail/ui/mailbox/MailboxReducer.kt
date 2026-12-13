@@ -176,7 +176,7 @@ fun reduce(
             session.copy(notice = Notice.SyncFailed(noticeId)),
         )
         is MailboxIntent.ReportClassificationHalted -> ReduceOutcome(
-            session.copy(notice = Notice.ClassificationHalted(noticeId, intent.kind)),
+            session.copy(notice = Notice.ClassificationHalted(noticeId, intent.reason)),
         )
     }
 }

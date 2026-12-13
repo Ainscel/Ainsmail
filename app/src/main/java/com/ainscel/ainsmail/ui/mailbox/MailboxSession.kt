@@ -1,6 +1,7 @@
 package com.ainscel.ainsmail.ui.mailbox
 
 import com.ainscel.ainsmail.model.Account
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
@@ -20,12 +21,6 @@ data class UndoRecord(
     val placements: Map<String, MailPlacement>,
 )
 
-enum class ClassificationHaltKind {
-    AuthInvalid,
-    InsufficientBalance,
-    BadModel,
-}
-
 sealed interface Notice {
     val id: Long
 
@@ -35,7 +30,7 @@ sealed interface Notice {
     data class SyncFailed(override val id: Long) : Notice
     data class ClassificationHalted(
         override val id: Long,
-        val kind: ClassificationHaltKind,
+        val reason: HaltReason,
     ) : Notice
 
     val canUndo: Boolean

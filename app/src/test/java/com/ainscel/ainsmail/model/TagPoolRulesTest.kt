@@ -407,4 +407,72 @@ class TagPoolRulesTest {
         assertEquals(TagPool.Pending, plan.catalog.find("新品")?.pool)
         assertEquals(setOf("AI", "新品"), plan.changedWords.map { it.name }.toSet())
     }
+
+    @Test
+    fun recentTriggerHistoryDebouncesSameDayHistoricalBurstInDescOrder() {
+        // 第 10 天先到达 -> count = 1, lastUsedAt = day(10)
+        var catalog = recordTagUsage(
+            catalog = TagCatalog(emptyList()),
+            rawName = "GitHub",
+            mailType = MailType.Notice,
+            eventTimeMillis = day(10),
+            nowMillis = day(10),
+        ).catalog
+
+        val seenTriggers = mutableListOf(day(10))
+        // 第 7 天第 1 封（10:04）倒序到达 -> 距 day(10) 满 3 天，计为第 2 次。
+        val t1 = day(7) + 4 * 60_000L
+        catalog = planModelClassification(
+            catalog = catalog,
+            existingTags = emptyList(),
+            type = MailType.Notice,
+            rawTags = listOf("GitHub"),
+            mailTimeMillis = t1,
+            nowMillis = day(10),
+            recentTriggersByKey = mapOf("github" to seenTriggers),
+        ).catalog
+        seenTriggers.add(t1)
+        assertEquals(2, catalog.find("GitHub")?.pendingCount)
+
+        // 同日 2 分钟前（10:02）与 4 分钟前（10:00）的连发旧信应命中 24h 去抖，绝不秒升活跃池。
+        for (offsetMin in listOf(2L, 0L)) {
+            val t = day(7) + offsetMin * 60_000L
+            catalog = planModelClassification(
+                catalog = catalog,
+                existingTags = emptyList(),
+                type = MailType.Notice,
+                rawTags = listOf("GitHub"),
+                mailTimeMillis = t,
+                nowMillis = day(10),
+                recentTriggersByKey = mapOf("github" to seenTriggers),
+            ).catalog
+        }
+        val word = catalog.find("GitHub")!!
+        assertEquals(TagPool.Pending, word.pool)
+        assertEquals(2, word.pendingCount)
+    }
+
+    @Test
+    fun tagPoolMergeCoalescesDuplicateKeepGroupsIntoSingleSummary() {
+        val catalog = TagCatalog(
+            listOf(
+                TagWord("Google", MailType.Notice, TagPool.Active, lastUsedAt = day(5)),
+                TagWord("谷歌", MailType.Notice, TagPool.Pending, lastUsedAt = day(6), pendingCount = 1),
+                TagWord("G家", MailType.Notice, TagPool.Pending, lastUsedAt = day(7), pendingCount = 1),
+            ),
+        )
+        val plan = planTagPoolMerge(
+            catalog = catalog,
+            groups = listOf(
+                TagMergeGroup("Google", listOf("谷歌")),
+                TagMergeGroup("Google", listOf("G家")),
+            ),
+            mailTagsById = emptyMap(),
+            nowMillis = day(10),
+        )
+        assertEquals(
+            listOf(AppliedTagMerge(keep = "Google", removed = listOf("谷歌", "G家"))),
+            plan.appliedMerges,
+        )
+    }
 }

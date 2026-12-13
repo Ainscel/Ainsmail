@@ -6,7 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.res.stringResource
 import com.ainscel.ainsmail.R
-import com.ainscel.ainsmail.ui.mailbox.ClassificationHaltKind
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.ui.mailbox.Notice
 
 /** 本期还没有行为的入口。只在界面上说明，不进邮箱归约。 */
@@ -47,10 +47,11 @@ private fun Notice.text(): String = when (this) {
     is Notice.Archived -> stringResource(R.string.list_archived)
     is Notice.NeedsReauth -> stringResource(R.string.sync_needs_reauth)
     is Notice.SyncFailed -> stringResource(R.string.sync_failed)
-    is Notice.ClassificationHalted -> when (kind) {
-        ClassificationHaltKind.AuthInvalid -> stringResource(R.string.classify_halt_auth)
-        ClassificationHaltKind.InsufficientBalance -> stringResource(R.string.classify_halt_balance)
-        ClassificationHaltKind.BadModel -> stringResource(R.string.classify_halt_model)
+    is Notice.ClassificationHalted -> when (reason) {
+        HaltReason.AuthInvalid -> stringResource(R.string.classify_halt_auth)
+        HaltReason.InsufficientBalance -> stringResource(R.string.classify_halt_balance)
+        HaltReason.BadModel -> stringResource(R.string.classify_halt_model)
+        HaltReason.MissingApiKey -> stringResource(R.string.settings_tags_ai_no_key)
     }
 }
 

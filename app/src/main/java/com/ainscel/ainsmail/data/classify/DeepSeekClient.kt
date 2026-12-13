@@ -1,6 +1,7 @@
 package com.ainscel.ainsmail.data.classify
 
 import android.util.Log
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.TokenUsage
 import com.ainscel.ainsmail.security.SecretRead
 import com.ainscel.ainsmail.security.SecretStore
@@ -10,6 +11,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -62,7 +66,7 @@ class DeepSeekClient(
     private val configProvider: () -> DeepSeekConfig?,
     private val io: CoroutineDispatcher,
     private val endpoint: String = DEEPSEEK_CHAT_ENDPOINT,
-    private val httpPost: (url: String, apiKey: String, requestBody: String) -> ClassifierHttpResponse = ::defaultHttpPost,
+    private val httpPost: suspend (url: String, apiKey: String, requestBody: String) -> ClassifierHttpResponse = ::defaultHttpPost,
     private val onUsage: (TokenUsage) -> Unit = {},
     private val logWarn: (String) -> Unit = { message -> Log.w(TAG, message) },
 ) {
@@ -100,6 +104,7 @@ class DeepSeekClient(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
             logWarn("http_io ${error.javaClass.simpleName}")
             return@withContext DeepSeekCallResult.Retryable(
                 kind = RetryableKind.TransportOrServer,
@@ -223,7 +228,7 @@ class DeepSeekClient(
                     ("not exist" in detail || "not_found" in detail || "does not exist" in detail || "invalid" in detail) ->
                     DeepSeekCallResult.Halted(HaltReason.BadModel)
                 else -> DeepSeekCallResult.Retryable(
-                    kind = RetryableKind.TransportOrServer,
+                    kind = RetryableKind.InvalidOutput,
                     reason = "http_400",
                 )
             }
@@ -243,12 +248,15 @@ class DeepSeekClient(
         private fun JsonObject.longField(key: String): Long? =
             (this[key] as? JsonPrimitive)?.longOrNull
 
-        private fun defaultHttpPost(
+        private suspend fun defaultHttpPost(
             url: String,
             apiKey: String,
             requestBody: String,
         ): ClassifierHttpResponse {
             val connection = URL(url).openConnection() as HttpURLConnection
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { connection.disconnect() }
+            }
             try {
                 connection.requestMethod = "POST"
                 connection.instanceFollowRedirects = false
@@ -274,14 +282,15 @@ class DeepSeekClient(
                     retryAfterMs = retryAfter,
                 )
             } finally {
+                cancelHandle?.dispose()
                 connection.disconnect()
             }
         }
 
-        private fun parseRetryAfterMs(header: String?): Long? {
+        internal fun parseRetryAfterMs(header: String?): Long? {
             val seconds = header?.trim()?.toLongOrNull() ?: return null
             if (seconds < 0L) return null
-            return (seconds * 1_000L).coerceAtMost(MAX_RETRY_AFTER_MS)
+            return seconds.coerceAtMost(MAX_RETRY_AFTER_MS / 1_000L) * 1_000L
         }
 
         private fun readLimitedUtf8(input: InputStream, maxBytes: Int): String {

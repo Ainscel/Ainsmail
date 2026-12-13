@@ -48,20 +48,21 @@ class AppGraph private constructor(appContext: Context) {
         onUsage = aiPrefs::recordTokenUsage,
     )
     private val mailClassifier: DeepSeekClassifier = DeepSeekClassifier(deepSeekClient)
+    val classificationPipeline: MailClassificationPipeline = createMailClassificationPipeline(
+        store = mailStore,
+        secrets = secrets,
+        aiPrefs = aiPrefs,
+        classifier = mailClassifier,
+        runAutoBootstrap = { tagAiService.bootstrapPendingTags(emitEvent = true) },
+        io = Dispatchers.IO,
+    )
     val tagAiService: TagPoolAiService = createTagPoolAiService(
         client = deepSeekClient,
         classifier = mailClassifier,
         store = mailStore,
         aiPrefs = aiPrefs,
         io = Dispatchers.IO,
-    )
-    val classificationPipeline: MailClassificationPipeline = createMailClassificationPipeline(
-        store = mailStore,
-        secrets = secrets,
-        aiPrefs = aiPrefs,
-        classifier = mailClassifier,
-        tagAiService = tagAiService,
-        io = Dispatchers.IO,
+        runExclusiveWithPipeline = { block -> classificationPipeline.runWithWorkersPaused(block) },
     )
 
     companion object {

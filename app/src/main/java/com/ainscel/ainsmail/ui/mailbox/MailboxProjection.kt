@@ -128,15 +128,30 @@ private fun scanRows(
     val sectionMailIds = HashSet<String>()
     val visible = ArrayList<Mail>()
     val tagKeys = session.selectedTagKeys()
+    val needClassifyingWindow = showClassifyingEnabled &&
+        session.section == Section.Inbox &&
+        session.typeFilter == null &&
+        autoClassifyLimit > 0
+    val inboxWindowCandidates = if (needClassifyingWindow) ArrayList<Mail>() else null
+    var inboxSortedDesc = true
+    var prevInboxTime = Long.MAX_VALUE
     for (mail in session.mails) {
+        if (inboxWindowCandidates != null &&
+            mail.remoteFolder == RemoteFolder.Inbox &&
+            !mail.locallyDeleted
+        ) {
+            if (mail.timeMillis > prevInboxTime) inboxSortedDesc = false
+            prevInboxTime = mail.timeMillis
+            inboxWindowCandidates.add(mail)
+        }
         if (!mail.inScope(session.scope) || !mail.inSection(session.section)) continue
         sectionMailIds.add(mail.id)
         if (session.matchesFilters(mail, tagKeys)) visible.add(mail)
     }
     if (visible.size > 1) visible.sortByDescending { it.timeMillis }
-    val classifyingWindowIds = computeClassifyingWindowIds(
-        session = session,
-        showClassifyingEnabled = showClassifyingEnabled,
+    val classifyingWindowIds = buildClassifyingWindowIds(
+        inboxAll = inboxWindowCandidates,
+        alreadySortedDesc = inboxSortedDesc,
         autoClassifyLimit = autoClassifyLimit,
     )
     val accountsById = HashMap<String, Account>(session.accounts.size)
@@ -182,23 +197,17 @@ private fun scanRows(
 /**
  * 与数据库 `unclassifiedInboxHeadersInWindow` 同口径：
  * 若设置了最新 N 封自动解析上限且当前收件箱（含已归档）未删邮件超过 N 封，仅前 N 封允许显示「分类中」。
- * 返回 null 表示不限制窗口（全部允许）。
+ * 源列表已降序时直接取前 N 个 id，跳过 O(N log N) 排序；返回 null 表示不限制窗口。
  */
-private fun computeClassifyingWindowIds(
-    session: MailboxSession,
-    showClassifyingEnabled: Boolean,
+private fun buildClassifyingWindowIds(
+    inboxAll: ArrayList<Mail>?,
+    alreadySortedDesc: Boolean,
     autoClassifyLimit: Int,
 ): Set<String>? {
-    if (!showClassifyingEnabled || session.section != Section.Inbox || session.typeFilter != null) return null
-    if (autoClassifyLimit <= 0) return null
-    val inboxAll = ArrayList<Mail>()
-    for (mail in session.mails) {
-        if (mail.remoteFolder == RemoteFolder.Inbox && !mail.locallyDeleted) {
-            inboxAll.add(mail)
-        }
+    if (inboxAll == null || autoClassifyLimit <= 0 || inboxAll.size <= autoClassifyLimit) return null
+    if (!alreadySortedDesc) {
+        inboxAll.sortByDescending { it.timeMillis }
     }
-    if (inboxAll.size <= autoClassifyLimit) return null
-    inboxAll.sortByDescending { it.timeMillis }
     val allowed = HashSet<String>(autoClassifyLimit * 2)
     for (i in 0 until autoClassifyLimit) {
         allowed.add(inboxAll[i].id)

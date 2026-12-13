@@ -35,42 +35,19 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.data.AppGraph
-import com.ainscel.ainsmail.data.SampleAccounts
-import com.ainscel.ainsmail.data.classify.HaltReason
-import com.ainscel.ainsmail.data.classify.TagAiActionResult
-import com.ainscel.ainsmail.data.mail.FirstSyncOutcome
-import com.ainscel.ainsmail.data.mail.MailFirstSync
-import com.ainscel.ainsmail.data.mail.MailLocalStore
 import com.ainscel.ainsmail.data.mail.scheduleInboxSync
-import com.ainscel.ainsmail.data.sampleCatalog
-import com.ainscel.ainsmail.data.sampleMails
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.Provider
-import com.ainscel.ainsmail.model.RemoteImageStyle
 import com.ainscel.ainsmail.ui.account.AccountLoginLayer
 import com.ainscel.ainsmail.ui.account.AccountLoginViewModel
 import com.ainscel.ainsmail.ui.detail.MailReaderViewModel
 import com.ainscel.ainsmail.ui.detail.MailWebHost
-import com.ainscel.ainsmail.ui.detail.ReaderBodyPort
-import com.ainscel.ainsmail.ui.mailbox.BodyWash
-import com.ainscel.ainsmail.ui.mailbox.ClassificationHaltKind
-import com.ainscel.ainsmail.ui.mailbox.InitialSyncResult
-import com.ainscel.ainsmail.ui.mailbox.MailClassifyPort
-import com.ainscel.ainsmail.ui.mailbox.MailClassifyState
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
-import com.ainscel.ainsmail.ui.mailbox.MailboxStorePort
-import com.ainscel.ainsmail.ui.mailbox.MailboxSyncHint
-import com.ainscel.ainsmail.ui.mailbox.MailboxSyncPort
 import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
-import com.ainscel.ainsmail.ui.settings.TagAiOutcome
-import com.ainscel.ainsmail.ui.settings.TagSettingsPort
 import com.ainscel.ainsmail.ui.shell.AccountOverlay
 import com.ainscel.ainsmail.ui.shell.OverlayController
 import com.ainscel.ainsmail.ui.shell.isWideWindow
 import com.ainscel.ainsmail.ui.shell.rememberSplitFraction
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
 
 @Composable
 fun MailApp(
@@ -85,114 +62,16 @@ fun MailApp(
     val display = graph.display
     val aiPrefs = graph.aiPrefs
     val mailStore = graph.mailStore
-    val firstSync = graph.firstSync
-    val liveSync = graph.liveSync
-    val pipeline = graph.bodyPipeline
-    val classifyPipeline = graph.classificationPipeline
-    val tagAiService = graph.tagAiService
-    val bodyWash = remember(pipeline) {
-        BodyWash(
-            attach = pipeline::attach,
-            resume = pipeline::resume,
-            pause = pipeline::pause,
-            stop = pipeline::stop,
-        )
-    }
-    val classifyPort = remember(classifyPipeline, aiPrefs) {
-        MailClassifyPort(
-            state = combine(classifyPipeline.state, aiPrefs.autoClassifyLimit) { snapshot, limit ->
-                MailClassifyState(
-                    active = snapshot.showClassifyingEnabled,
-                    parkedMailIds = snapshot.parkedMailIds,
-                    autoClassifyLimit = limit,
-                )
-            },
-            attach = classifyPipeline::attach,
-            resume = { onHalted ->
-                classifyPipeline.resume { reason ->
-                    reason.toKind()?.let(onHalted)
-                }
-            },
-            setOnline = classifyPipeline::setOnline,
-            pause = classifyPipeline::pause,
-            stop = classifyPipeline::stop,
-        )
-    }
-    val tagPort = remember(mailStore, aiPrefs, tagAiService) {
-        TagSettingsPort(
-            observeCatalog = mailStore::observeTagCatalog,
-            ensureSeeded = { mailStore.ensureTagCatalogSeededAndSweep() },
-            addWord = { raw, type, pool -> mailStore.addManualTagWord(raw, type, pool) },
-            deleteWord = mailStore::deleteManualTagWord,
-            observeCollectionConfig = { aiPrefs.tagCollection },
-            observeSampleLimit = { aiPrefs.autoClassifyLimit },
-            observeBootstrapRunning = { tagAiService.bootstrapRunning },
-            observeBootstrapOutcome = { tagAiService.bootstrapResults.map { it.toUiOutcome() } },
-            setCollectionEnabled = { enabled, activeAndPending ->
-                aiPrefs.setTagCollectionEnabled(enabled, activeAndPending)
-            },
-            setCollectionScheme = { scheme, activeAndPending ->
-                aiPrefs.setTagCollectionScheme(scheme, activeAndPending)
-            },
-            runBootstrap = { tagAiService.bootstrapPendingTags(emitEvent = false).toUiOutcome() },
-            runBackfill = { tagAiService.backfillUntaggedMails().toUiOutcome() },
-            runRetag = { tagAiService.retagRecentMails().toUiOutcome() },
-            runOrganize = { tagAiService.organizeTagPool().toUiOutcome() },
-        )
-    }
+    val bodyWash = remember(graph) { buildBodyWash(graph) }
+    val classifyPort = remember(graph) { buildClassifyPort(graph) }
+    val tagPort = remember(graph) { buildTagSettingsPort(graph) }
     val mailboxFactory = remember(graph, bodyWash, classifyPort) {
-        val storePort = MailboxStorePort(
-            observeMails = mailStore::observeMails,
-            observeCatalog = mailStore::observeTagCatalog,
-            initTagCatalog = { mailStore.ensureTagCatalogSeededAndSweep() },
-            persistMails = mailStore::persistLocalMails,
-            persistMailTypes = mailStore::setMailTypes,
-            persistManualTag = { ids, raw -> mailStore.applyManualTag(ids, raw) },
-            clearStoredMail = mailStore::clearMailCache,
-        )
-        val syncPort = MailboxSyncPort(
-            syncAccounts = { ids -> initialSync(mailStore, firstSync, ids) },
-            watchScope = { ids, section, onHint, onInitialPullDone ->
-                liveSync.watch(
-                    accountIds = ids,
-                    section = section,
-                    onHint = { outcome -> outcome.toHint()?.let(onHint) },
-                    onInitialPullDone = onInitialPullDone,
-                )
-            },
-            pushSeen = liveSync::pushSeen,
-            forgetAccounts = firstSync::forgetAccounts,
-        )
-        MailboxViewModel.factory(
-            accounts = SampleAccounts,
-            mails = sampleMails(System.currentTimeMillis()),
-            catalog = sampleCatalog(),
-            book = book,
-            store = storePort,
-            sync = syncPort,
-            bodyWash = bodyWash,
-            classifyPort = classifyPort,
-            display = display,
-            io = Dispatchers.IO,
-        )
+        buildMailboxViewModelFactory(graph, bodyWash, classifyPort)
     }
     val mailbox = viewModel<MailboxViewModel>(factory = mailboxFactory)
     val webHost = remember { MailWebHost.shared() }
     val readerFactory = remember(graph, mailbox, webHost) {
-        MailReaderViewModel.factory(
-            port = ReaderBodyPort(
-                prioritize = pipeline::prioritizeAndAwait,
-                readMarkdown = mailStore::readMarkdown,
-                readHtml = mailStore::readHtml,
-                reloadImages = pipeline::reloadImages,
-                invalidateBody = mailStore::invalidateBody,
-                findMail = mailbox::findMail,
-                reauthAccountIds = { mailbox.reauthAccountIds },
-                autoLoadImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
-                prioritizeClassification = classifyPipeline::prioritize,
-            ),
-            initialWebCreated = webHost.isCreated,
-        )
+        buildReaderViewModelFactory(graph, mailbox, webHost)
     }
     val reader = viewModel<MailReaderViewModel>(factory = readerFactory)
     val login = viewModel<AccountLoginViewModel>(factory = AccountLoginViewModel.factory(context, book))
@@ -367,48 +246,5 @@ private fun TemporaryRefreshPill(mailbox: MailboxViewModel) {
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
             color = Color.White,
         )
-    }
-}
-
-private suspend fun initialSync(
-    mailStore: MailLocalStore,
-    firstSync: MailFirstSync,
-    ids: List<String>,
-): InitialSyncResult {
-    val need = ids.filter { mailStore.needsInitialSync(it) }
-    if (need.isEmpty()) return InitialSyncResult(hints = emptyList(), readyIds = ids)
-    val hints = firstSync.syncAll(need).mapNotNull { it.toHint() }
-    val failed = hints.map { it.accountId }.toSet()
-    return InitialSyncResult(
-        hints = hints,
-        readyIds = ids.filter { it !in failed },
-    )
-}
-
-private fun FirstSyncOutcome.toHint(): MailboxSyncHint? = when (this) {
-    FirstSyncOutcome.Ok -> null
-    is FirstSyncOutcome.NeedsReauth -> MailboxSyncHint.NeedsReauth(accountId)
-    is FirstSyncOutcome.Failed -> MailboxSyncHint.Failed(accountId)
-}
-
-private fun HaltReason.toKind(): ClassificationHaltKind? = when (this) {
-    HaltReason.MissingApiKey -> null
-    HaltReason.AuthInvalid -> ClassificationHaltKind.AuthInvalid
-    HaltReason.InsufficientBalance -> ClassificationHaltKind.InsufficientBalance
-    HaltReason.BadModel -> ClassificationHaltKind.BadModel
-}
-
-private fun TagAiActionResult.toUiOutcome(): TagAiOutcome = when (this) {
-    is TagAiActionResult.Bootstrapped -> TagAiOutcome.Bootstrapped(addedNames)
-    is TagAiActionResult.Backfilled -> TagAiOutcome.Backfilled(taggedCount, scannedCount)
-    is TagAiActionResult.Retagged -> TagAiOutcome.Retagged(updatedCount, scannedCount)
-    is TagAiActionResult.Organized -> TagAiOutcome.Organized(merges)
-    TagAiActionResult.NothingToProcess -> TagAiOutcome.NothingToProcess
-    is TagAiActionResult.Failed -> when (haltReason) {
-        HaltReason.MissingApiKey -> TagAiOutcome.MissingApiKey
-        HaltReason.AuthInvalid -> TagAiOutcome.AuthInvalid
-        HaltReason.InsufficientBalance -> TagAiOutcome.InsufficientBalance
-        HaltReason.BadModel -> TagAiOutcome.BadModel
-        null -> TagAiOutcome.Failed
     }
 }
