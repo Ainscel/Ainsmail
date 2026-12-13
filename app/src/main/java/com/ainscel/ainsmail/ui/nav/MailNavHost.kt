@@ -71,7 +71,10 @@ internal fun MailNavHost(
                     val actions = remember(mailbox, backStack, overlay, scope) {
                         MailListActions(
                             onIntent = mailbox::onIntent,
-                            onOpenMail = { id -> openMail(backStack, id) },
+                            onOpenMail = { id ->
+                                mailbox.perform(MailboxIntent.MarkMailRead(id))
+                                openMail(backStack, id)
+                            },
                             onCompose = { backStack.add(ComposeRoute()) },
                             onOpenOverlay = { overlay.open(scope) },
                         )
@@ -93,6 +96,7 @@ internal fun MailNavHost(
                     val detail = mailbox.detail(route.mailId)
                     LaunchedEffect(route.mailId, detail?.isSample) {
                         if (detail != null) {
+                            mailbox.perform(MailboxIntent.MarkMailRead(route.mailId))
                             reader.openMail(
                                 id = route.mailId,
                                 sample = detail.isSample,

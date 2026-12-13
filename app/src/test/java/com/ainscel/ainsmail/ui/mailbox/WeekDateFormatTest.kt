@@ -19,24 +19,25 @@ class WeekDateFormatTest {
     }
 
     @Test
-    fun relativeStyleStartsFromYesterday() {
-        // 2026-11-18 是周三，本周从 11-16（周一）到 11-22（周日）。
-        val now = at(2026, 11, 18, 9, 5)
-        assertEquals("08:00", format(at(2026, 11, 18, 8, 0), now, WeekDateStyle.Relative))
-        assertEquals("昨天", format(at(2026, 11, 17, 23, 0), now, WeekDateStyle.Relative))
-        assertEquals("周一", format(at(2026, 11, 16, 8, 0), now, WeekDateStyle.Relative))
-        assertEquals("周五", format(at(2026, 11, 20, 8, 0), now, WeekDateStyle.Relative))
-        assertEquals("周日", format(at(2026, 11, 22, 8, 0), now, WeekDateStyle.Relative))
-        assertEquals("11月15日", format(at(2026, 11, 15, 8, 0), now, WeekDateStyle.Relative))
+    fun relativeStyleUsesYesterdayAndDayBeforeYesterdayOnly() {
+        val now = at(2026, 12, 14, 9, 5)
+        assertEquals("08:00", format(at(2026, 12, 14, 8, 0), now, WeekDateStyle.Relative))
+        assertEquals("昨天", format(at(2026, 12, 13, 23, 0), now, WeekDateStyle.Relative))
+        assertEquals("前天", format(at(2026, 12, 12, 8, 0), now, WeekDateStyle.Relative))
+        assertEquals("12月11日", format(at(2026, 12, 11, 8, 0), now, WeekDateStyle.Relative))
         assertEquals("10月20日", format(at(2026, 10, 20, 8, 0), now, WeekDateStyle.Relative))
     }
 
     @Test
-    fun yesterdayStaysYesterdayWhenItFallsInThePreviousWeek() {
-        // 2026-11-16 是周一。昨天是 11-15，已不属于这一周。
-        val now = at(2026, 11, 16, 10, 0)
-        assertEquals("昨天", format(at(2026, 11, 15, 21, 0), now, WeekDateStyle.Relative))
-        assertEquals("11月14日", format(at(2026, 11, 14, 21, 0), now, WeekDateStyle.Relative))
+    fun relativeLabelsWorkAcrossMonthAndYearBoundaries() {
+        val dec1 = at(2026, 12, 1, 10, 0)
+        assertEquals("昨天", format(at(2026, 11, 30, 21, 0), dec1, WeekDateStyle.Relative))
+        assertEquals("前天", format(at(2026, 11, 29, 21, 0), dec1, WeekDateStyle.Relative))
+        assertEquals("11月28日", format(at(2026, 11, 28, 21, 0), dec1, WeekDateStyle.Relative))
+
+        val jan1 = at(2027, 1, 1, 10, 0)
+        assertEquals("昨天", format(at(2026, 12, 31, 21, 0), jan1, WeekDateStyle.Relative))
+        assertEquals("前天", format(at(2026, 12, 30, 21, 0), jan1, WeekDateStyle.Relative))
     }
 
     private fun format(mail: Long, now: Long, style: WeekDateStyle): String =

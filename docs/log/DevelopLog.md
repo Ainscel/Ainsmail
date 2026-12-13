@@ -815,3 +815,12 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **标签投影排序**：`MailboxProjection.kt` 新增 `projectRowTags`，取消 `mail.tagNames.asReversed()` 并按 `TagPool.ordinal` 稳定排序（活跃 → 陈旧 → 待定），确保左对齐时活跃标签始终在左、虚线待定标签在右，且同池内保持原顺序。
 - **单测与文档**：在 `MailboxReducerTest.kt` 新增 `projectedRowTagsPlaceActiveLeftAndPendingRightWhilePreservingPoolOrder` 回归用例；同步更新 `docs/prd/需求文档.md` 第 6.2 节。
 - `:app:compileDebugKotlin` 与 `:app:testDebugUnitTest` 全部通过（零警告）。
+
+
+## 2026-12-14 00:39
+
+调整列表时间分桶为「近三天 / 本月更早」与昨天/前天相对称呼，并修复打开未读邮件不自动标记已读的问题。
+
+- **列表时间分桶与近期日期显示**：`TimeBucket.kt` 将原先按自然周划分的「本周 / 一周前」改为按「近三天 / 本月更早」划分（与今天同年同月且不早于前天归「近三天」，同年同月更早归「本月更早」，月份作为强分割，跨月的昨天/前天直接归上个月或去年；绝对日期与相对日期共用同一分桶），同步清理不再使用的 `sameCalendarWeek`；`MailboxProjection.formatMailTime` 相对模式下改为仅对昨天/前天显示「昨天」「前天」，更早显示月日；同步更新 `strings.xml` 显示设置文案与 `DevelopTask.md` 0.1/0.2 描述。
+- **打开未读邮件自动标已读**：新增 `MailboxIntent.MarkMailRead(id)`，纳入 `LocalMailOverlay.writesLocalMail()` 与 `MailboxReducer.markMailRead`（已读邮件幂等跳过）；`MailNavHost` 在点击打开邮件及 `MailDetailRoute` 载入时触发，复用既有本地落库（`seenPending`）与 IMAP `\Seen` 异步回写链路。
+- 更新 `TimeBucketTest`、`WeekDateFormatTest` 并补充 `MailboxReducerTest.markMailReadUpdatesOnlyTargetUnreadMailAndWritesLocal`；`:app:compileDebugKotlin` 与 `:app:testDebugUnitTest` 全部通过（零警告）。

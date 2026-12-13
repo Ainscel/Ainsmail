@@ -556,6 +556,22 @@ class MailboxReducerTest {
             rows.getValue("unknownPending").tags,
         )
     }
+
+    @Test
+    fun markMailReadUpdatesOnlyTargetUnreadMailAndWritesLocal() {
+        val initial = session(
+            mail("a", unread = true),
+            mail("b", unread = true),
+        )
+        val after = reduce(initial, MailboxIntent.MarkMailRead("a"), noticeId = 1L).session
+        assertFalse(after.mail("a").unread)
+        assertTrue(after.mail("b").unread)
+        assertTrue(MailboxIntent.MarkMailRead("a").writesLocalMail())
+
+        // 已读邮件再次打开不产生多余状态变更。
+        val noop = reduce(after, MailboxIntent.MarkMailRead("a"), noticeId = 2L).session
+        assertEquals(after, noop)
+    }
 }
 
 private fun MailboxSession.selecting(vararg ids: String): MailboxSession =

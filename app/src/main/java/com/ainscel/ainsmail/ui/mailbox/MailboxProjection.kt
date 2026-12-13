@@ -317,9 +317,7 @@ fun avatarHue(name: String): Float = ((name.hashCode() and 0x7fffffff) % 360).to
 /** 中文取前两个字，拉丁字母取前两个字母。空白不算。 */
 fun avatarLabel(name: String): String = name.filter { !it.isWhitespace() }.take(2)
 
-private val WeekdayLabels = arrayOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-
-/** 把绝对时刻格式化成设备时区里的本地时间。今天只显示时分，日期从昨天开始。 */
+/** 把绝对时刻格式化成设备时区里的本地时间。今天只显示时分，相对模式下昨天、前天显示称呼，更早显示月日。 */
 fun formatMailTime(
     epochMillis: Long,
     nowMillis: Long,
@@ -331,17 +329,14 @@ fun formatMailTime(
     val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
     if (mailDate == today) return "%02d:%02d".format(moment.hour, moment.minute)
     if (weekDate == WeekDateStyle.Relative) {
-        relativeWeekLabel(mailDate, today)?.let { return it }
+        relativeDateLabel(mailDate, today)?.let { return it }
     }
     return "${moment.monthValue}月${moment.dayOfMonth}日"
 }
 
-/**
- * 昨天，以及同一自然周里更早或更晚的周几。今天不进这里。
- * 昨天即使落在上一周也用「昨天」。更早又跨周的返回空，改显示月日。
- */
-private fun relativeWeekLabel(mailDate: LocalDate, today: LocalDate): String? {
-    if (mailDate == today.minusDays(1)) return "昨天"
-    if (!sameCalendarWeek(mailDate, today)) return null
-    return WeekdayLabels[mailDate.dayOfWeek.value - 1]
+/** 昨天与前天显示相对称呼（即使跨月或跨年），其余日期显示月日。 */
+private fun relativeDateLabel(mailDate: LocalDate, today: LocalDate): String? = when (mailDate) {
+    today.minusDays(1) -> "昨天"
+    today.minusDays(2) -> "前天"
+    else -> null
 }

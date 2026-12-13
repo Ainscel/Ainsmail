@@ -121,6 +121,7 @@ sealed interface MailboxIntent {
     data object EnterMultiSelect : MailboxIntent
     data object ExitMultiSelect : MailboxIntent
     data class ToggleSelected(val id: String) : MailboxIntent
+    data class MarkMailRead(val id: String) : MailboxIntent
     data object MarkVisibleRead : MailboxIntent
     data object DeleteSelected : MailboxIntent
     data class DeleteMail(val id: String) : MailboxIntent

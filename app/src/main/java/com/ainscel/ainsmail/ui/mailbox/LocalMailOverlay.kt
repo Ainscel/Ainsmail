@@ -10,7 +10,9 @@ fun MailboxIntent.writesLocalMail(): Boolean = when (this) {
     MailboxIntent.ArchiveSelected,
     MailboxIntent.Undo,
     -> true
-    is MailboxIntent.DeleteMail -> true
+    is MailboxIntent.MarkMailRead,
+    is MailboxIntent.DeleteMail,
+    -> true
     else -> false
 }
 

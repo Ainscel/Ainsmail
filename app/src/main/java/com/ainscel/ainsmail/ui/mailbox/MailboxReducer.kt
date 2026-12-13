@@ -68,6 +68,7 @@ fun reduce(
             }
             ReduceOutcome(session.copy(selectedIds = next))
         }
+        is MailboxIntent.MarkMailRead -> ReduceOutcome(session.markMailRead(intent.id))
         MailboxIntent.MarkVisibleRead -> ReduceOutcome(session.markVisibleRead())
         MailboxIntent.DeleteSelected -> ReduceOutcome(session.delete(session.selectedIds, noticeId))
         is MailboxIntent.DeleteMail -> ReduceOutcome(session.delete(setOf(intent.id), noticeId))
@@ -232,6 +233,14 @@ private fun MailboxSession.keepVisibleSelection(): MailboxSession {
     for (mail in visibleMails()) visibleIds.add(mail.id)
     val next = selectedIds.intersect(visibleIds)
     return if (next == selectedIds) this else copy(selectedIds = next)
+}
+
+private fun MailboxSession.markMailRead(id: String): MailboxSession {
+    val index = mails.indexOfFirst { it.id == id }
+    if (index < 0 || !mails[index].unread) return this
+    val updated = mails.toMutableList()
+    updated[index] = mails[index].copy(unread = false)
+    return copy(mails = updated)
 }
 
 private fun MailboxSession.markVisibleRead(): MailboxSession {
