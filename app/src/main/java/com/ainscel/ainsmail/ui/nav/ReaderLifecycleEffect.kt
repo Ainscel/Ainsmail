@@ -100,6 +100,7 @@ internal fun ReaderLifecycleEffect(
                     return@LaunchedEffect
                 }
                 webHost.load(
+                    mailId = work.mailId,
                     html = html.html,
                     allowsImages = html.allowsImages,
                     loadToken = work.token,

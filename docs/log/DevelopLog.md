@@ -623,3 +623,12 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - `DisplaySettings` / `SettingsScreen` 复用 `ChoiceGroup` 展示「不自动加载图片 / 自动加载图片」单选组。
 - `MailBodyPipeline` 洗涤新邮件时读取该偏好决定是否保留安全外链图；`MailReaderViewModel` 打开此前已落盘但曾拦截外链图的邮件时，若用户已开启自动加载，先零等待显示已缓存正文再异步自动补洗外链图并就地刷新 WebView。
 - `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 14:37
+
+按 Gmail 单滚动引擎思路重构详情页标题与 WebView 联动滚动，彻底消除双 Scroller 接力顿挫。
+
+- **单引擎滚动架构**：移除 `TouchGatedFrameLayout` 里约 250 行触摸拦截、`VelocityTracker` 与 `OverScroller` 接力逻辑；WebView 始终 `MATCH_PARENT` 并作为全页唯一滚动引擎，仅通过 `OnScrollChangeListener` 将真实 `scrollY` 同步给 `DetailHeaderScrollState`，原生标题通过 `graphicsLayer { translationY = -headerOffsetPx }` 在绘制阶段平滑跟随，从底甩回顶全程沿 Chromium 同一条 120Hz 物理曲线滚动，不再卡在标题下或顿一下。
+- **1:1 顶部占位与宽表格独立缩放**：`MailHtmlWrapper` 改用 `width=device-width, initial-scale=1.0, user-scalable=yes` 保证 `.ainsmail-header-spacer` 永远 1:1 对齐原生标题高度（`MailWebHost.onHeaderMetrics` 按 `mailId` 精确同步每封信测量后的标题高度）；固定宽表格（如 600px）仅对内部 `.ainsmail-mail-content` 计算并应用 CSS `zoom`（配合横向滚动），不影响顶部与底部占位。
+- **标题区拖动直通**：`MailDetailPane` 通过窗口坐标 `forwardHeaderDragToWeb` 将原生标题区的上下拖动与甩动直接转发给 `webHost.scrollBy` / `flingBy`，无平移反馈抖动且保留长按选词；同步更新 `DetailHeaderScrollTest` 与 `MailHtmlWrapperTest`。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。

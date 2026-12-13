@@ -5,11 +5,8 @@ import android.content.Context
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
-import android.view.VelocityTracker
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -17,76 +14,18 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.OverScroller
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * 裁剪、控制触摸透传，并与上层 Compose 原生标题联动滚动的 WebView 容器。
+ * 裁剪并控制触摸透传的容器。
  * - 非原版式态拦住触摸，防止底层 WebView 误抢焦点或滚动；
- * - 原版式态下优先用原生标题吸收首段纵向拖动与惯性（保持双指缩放、横滑与长按选词完全原生）。
+ * - 原版式态完全放行给 Chromium 原生单滚动引擎，并把 scrollY 同步给上层原生标题。
  */
 internal class TouchGatedFrameLayout(context: Context) : FrameLayout(context) {
     var interactive: Boolean = false
     var onWidthChanged: ((Int) -> Unit)? = null
     var headerScroll: DetailHeaderScrollState? = null
-
-    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-    private val minFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity
-    private val maxFlingVelocity = ViewConfiguration.get(context).scaledMaximumFlingVelocity
-    private val scroller = OverScroller(context)
-
-    private var velocityTracker: VelocityTracker? = null
-    private var startX = 0f
-    private var startY = 0f
-    private var lastY = 0f
-    private var touchDown = false
-    private var pinching = false
-    private var draggingVertical = false
-    private var hijackedWebView = false
-    private var flingActive = false
-    private var prevFlingY = 0
-    private var lastScrollTimeMs = 0L
-    private var observedUpVelocityPxPerSec = 0f
-    private var pendingTouchUpVelocityPxPerSec = 0f
-    private var pendingTouchUpTimeMs = 0L
     private var boundWebView: WebView? = null
-
-    private val flingStep = object : Runnable {
-        override fun run() {
-            if (!flingActive) return
-            val web = childWebView()
-            if (web == null || !scroller.computeScrollOffset()) {
-                flingActive = false
-                return
-            }
-            val currY = scroller.currY
-            val delta = currY - prevFlingY
-            prevFlingY = currY
-            if (delta != 0) {
-                val state = headerScroll
-                if (delta > 0 && state != null && state.headerOffsetPx >= state.headerHeightPx.toFloat()) {
-                    // 标题已完全收起，把剩余惯性交给 Chromium 原生滚动，手感更顺滑。
-                    val remainingVelocity = scroller.currVelocity.roundToInt()
-                    stopFling()
-                    if (remainingVelocity > minFlingVelocity) {
-                        web.flingScroll(0, remainingVelocity)
-                    }
-                    return
-                }
-                val moved = applyLinkedDelta(web, delta.toFloat())
-                if (!moved) {
-                    stopFling()
-                    return
-                }
-            }
-            if (scroller.isFinished) {
-                flingActive = false
-            } else {
-                postOnAnimation(this)
-            }
-        }
-    }
 
     init {
         clipChildren = true
@@ -95,124 +34,17 @@ internal class TouchGatedFrameLayout(context: Context) : FrameLayout(context) {
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = !interactive
 
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (!interactive) return super.dispatchTouchEvent(ev)
-        val state = headerScroll
-        val web = childWebView()
-        if (state == null || state.headerHeightPx <= 0 || web == null) {
-            return super.dispatchTouchEvent(ev)
-        }
-
-        val action = ev.actionMasked
-        if (action == MotionEvent.ACTION_DOWN) {
-            touchDown = true
-            stopFling()
-            clearObservedFling()
-            recycleVelocityTracker()
-            velocityTracker = VelocityTracker.obtain()
-            pinching = false
-            draggingVertical = false
-            hijackedWebView = false
-            startX = ev.rawX
-            startY = ev.rawY
-            lastY = ev.rawY
-        }
-
-        trackRawVelocity(ev)
-
-        when (action) {
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                pinching = true
-                return super.dispatchTouchEvent(ev)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (pinching || ev.pointerCount > 1) {
-                    lastY = ev.rawY
-                    return super.dispatchTouchEvent(ev)
-                }
-                val rawX = ev.rawX
-                val rawY = ev.rawY
-                val dy = lastY - rawY
-                lastY = rawY
-
-                if (!draggingVertical) {
-                    val totalY = abs(rawY - startY)
-                    val totalX = abs(rawX - startX)
-                    if (totalY > touchSlop && totalY > totalX) {
-                        draggingVertical = true
-                    } else if (totalX > touchSlop && totalX > totalY) {
-                        return super.dispatchTouchEvent(ev)
-                    } else {
-                        return super.dispatchTouchEvent(ev)
-                    }
-                }
-
-                val shouldTakeUp = dy > 0f &&
-                    state.headerOffsetPx < state.headerHeightPx.toFloat() &&
-                    canCollapseHeader(web, state)
-                val shouldTakeDown = dy < 0f &&
-                    web.scrollY <= 0 &&
-                    state.headerOffsetPx > 0f
-
-                if (shouldTakeUp || shouldTakeDown || hijackedWebView) {
-                    if (!hijackedWebView) {
-                        hijackedWebView = true
-                        sendCancelToChild(ev)
-                    }
-                    applyLinkedDelta(web, dy)
-                    return true
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                touchDown = false
-                val handled = hijackedWebView
-                if (action == MotionEvent.ACTION_UP) {
-                    velocityTracker?.computeCurrentVelocity(1000, maxFlingVelocity.toFloat())
-                    val vy = -(velocityTracker?.yVelocity ?: 0f)
-                    if (handled) {
-                        if (abs(vy) > minFlingVelocity) {
-                            startFling(vy.roundToInt())
-                        }
-                    } else if (vy < -minFlingVelocity && web.scrollY > 0) {
-                        // WebView 接管了回顶惯性：记下离手初速度，若一帧内冲到 scrollY=0 时用于续接标题展开。
-                        pendingTouchUpVelocityPxPerSec = vy
-                        pendingTouchUpTimeMs = SystemClock.uptimeMillis()
-                    }
-                }
-                recycleVelocityTracker()
-                pinching = false
-                draggingVertical = false
-                hijackedWebView = false
-                return if (handled) true else super.dispatchTouchEvent(ev)
-            }
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
-    /** 供 Compose 原生标题区域拖动时复用同一套联动逻辑。 */
-    fun dragFromHeader(dy: Float) {
-        if (!interactive) return
-        stopFling()
-        val web = childWebView() ?: return
-        applyLinkedDelta(web, dy)
-    }
-
-    /** 供 Compose 原生标题区域甩动时复用同一套惯性逻辑。 */
-    fun flingFromHeader(velocityY: Float) {
-        if (!interactive) return
-        if (abs(velocityY) <= minFlingVelocity) return
-        startFling(velocityY.roundToInt())
-    }
-
-    /** 绑定子 WebView 的滚动回调，让 Chromium 原生回顶惯性到达 scrollY=0 后无缝续接展开标题。 */
     fun bindWebView(web: WebView) {
-        if (boundWebView === web) return
+        if (boundWebView === web) {
+            headerScroll?.syncToScrollY(web.scrollY)
+            return
+        }
         boundWebView?.setOnScrollChangeListener(null)
         boundWebView = web
-        web.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-            onWebScrollChanged(scrollY, oldScrollY)
+        web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            headerScroll?.syncToScrollY(scrollY)
         }
+        headerScroll?.syncToScrollY(web.scrollY)
     }
 
     fun unbindWebView(web: WebView) {
@@ -220,7 +52,6 @@ internal class TouchGatedFrameLayout(context: Context) : FrameLayout(context) {
             web.setOnScrollChangeListener(null)
             boundWebView = null
         }
-        clearObservedFling()
     }
 
     override fun onAttachedToWindow() {
@@ -229,175 +60,14 @@ internal class TouchGatedFrameLayout(context: Context) : FrameLayout(context) {
     }
 
     override fun onDetachedFromWindow() {
-        stopFling()
         boundWebView?.setOnScrollChangeListener(null)
         boundWebView = null
-        clearObservedFling()
-        recycleVelocityTracker()
         super.onDetachedFromWindow()
-    }
-
-    private fun onWebScrollChanged(scrollY: Int, oldScrollY: Int) {
-        val now = SystemClock.uptimeMillis()
-        if (touchDown || flingActive) {
-            lastScrollTimeMs = now
-            return
-        }
-        val delta = scrollY - oldScrollY
-        if (delta >= 0) {
-            // 正在向下滚动，清空向上回顶惯性记录。
-            clearObservedFling()
-            lastScrollTimeMs = now
-            return
-        }
-        if (scrollY > 0) {
-            val dtMs = (now - lastScrollTimeMs).coerceIn(4L, 120L)
-            val instantVelocity = (delta * 1000f / dtMs.toFloat())
-                .coerceIn(-maxFlingVelocity.toFloat(), 0f)
-            observedUpVelocityPxPerSec = if (observedUpVelocityPxPerSec < 0f && now - lastScrollTimeMs <= 80L) {
-                observedUpVelocityPxPerSec * 0.4f + instantVelocity * 0.6f
-            } else {
-                instantVelocity
-            }
-            lastScrollTimeMs = now
-            return
-        }
-        // scrollY == 0 且 oldScrollY > 0：Chromium 惯性刚好冲到正文顶边，把剩余向上的速度交给标题展开。
-        val state = headerScroll
-        if (state == null || state.headerOffsetPx <= 0f) {
-            clearObservedFling()
-            return
-        }
-        val handoffVelocity = when {
-            observedUpVelocityPxPerSec < -minFlingVelocity && now - lastScrollTimeMs <= 120L ->
-                observedUpVelocityPxPerSec
-            pendingTouchUpVelocityPxPerSec < -minFlingVelocity && now - pendingTouchUpTimeMs <= 200L ->
-                pendingTouchUpVelocityPxPerSec * 0.85f
-            else -> 0f
-        }
-        clearObservedFling()
-        if (handoffVelocity < -minFlingVelocity) {
-            startFling(handoffVelocity.roundToInt())
-        }
-    }
-
-    private fun clearObservedFling() {
-        observedUpVelocityPxPerSec = 0f
-        pendingTouchUpVelocityPxPerSec = 0f
-        pendingTouchUpTimeMs = 0L
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && w != oldw) onWidthChanged?.invoke(w)
-    }
-
-    private fun childWebView(): WebView? {
-        for (index in 0 until childCount) {
-            val child = getChildAt(index)
-            if (child is WebView) return child
-        }
-        return null
-    }
-
-    @Suppress("DEPRECATION")
-    private fun canCollapseHeader(web: WebView, state: DetailHeaderScrollState): Boolean {
-        if (state.headerHeightPx <= 0) return false
-        if (web.scrollY > 0 || web.canScrollVertically(1)) return true
-        val contentHeightPx = (web.contentHeight * web.scale).roundToInt()
-        if (contentHeightPx <= 0) return false
-        return contentHeightPx > (height - state.headerHeightPx)
-    }
-
-    /**
-     * 联动执行纵向偏移 [dy]（向上阅读为正，向下回顶为负）。
-     * 返回 true 表示标题或 WebView 实际产生了位移。
-     */
-    private fun applyLinkedDelta(web: WebView, dy: Float): Boolean {
-        val state = headerScroll ?: return false
-        if (dy == 0f) return false
-        var moved = false
-        if (dy > 0f) {
-            val allow = canCollapseHeader(web, state)
-            val consumed = state.consumeScroll(dy, allowCollapse = allow)
-            if (consumed != 0f) moved = true
-            val leftover = (dy - consumed).roundToInt()
-            if (leftover > 0 && scrollWebBy(web, leftover)) moved = true
-        } else {
-            val wantUp = (-dy).roundToInt()
-            val webConsumed = if (web.scrollY > 0) {
-                val step = minOf(web.scrollY, wantUp)
-                if (step > 0) {
-                    web.scrollBy(0, -step)
-                    moved = true
-                }
-                step
-            } else {
-                0
-            }
-            val remaining = dy + webConsumed
-            if (remaining < 0f && state.consumeScroll(remaining, allowCollapse = true) != 0f) {
-                moved = true
-            }
-        }
-        return moved
-    }
-
-    private fun scrollWebBy(web: WebView, dy: Int): Boolean {
-        if (dy <= 0 || !web.canScrollVertically(1)) return false
-        val before = web.scrollY
-        web.scrollBy(0, dy)
-        return web.scrollY != before
-    }
-
-    private fun startFling(velocityY: Int) {
-        stopFling()
-        prevFlingY = 0
-        scroller.fling(
-            0,
-            0,
-            0,
-            velocityY,
-            0,
-            0,
-            Int.MIN_VALUE / 2,
-            Int.MAX_VALUE / 2,
-        )
-        flingActive = true
-        postOnAnimation(flingStep)
-    }
-
-    private fun stopFling() {
-        if (!flingActive) return
-        flingActive = false
-        removeCallbacks(flingStep)
-        scroller.abortAnimation()
-    }
-
-    private fun sendCancelToChild(source: MotionEvent) {
-        val cancel = MotionEvent.obtain(source)
-        cancel.action = MotionEvent.ACTION_CANCEL
-        try {
-            super.dispatchTouchEvent(cancel)
-        } finally {
-            cancel.recycle()
-        }
-    }
-
-    private fun trackRawVelocity(ev: MotionEvent) {
-        val tracker = velocityTracker ?: return
-        val copy = MotionEvent.obtain(ev)
-        copy.setLocation(ev.rawX, ev.rawY)
-        try {
-            tracker.addMovement(copy)
-        } finally {
-            copy.recycle()
-        }
-    }
-
-    private fun recycleVelocityTracker() {
-        velocityTracker?.recycle()
-        velocityTracker = null
     }
 }
 
@@ -413,6 +83,8 @@ class MailWebHost private constructor() {
     private var activeToken: Long = -1L
     private var pendingLoad: PendingLoad? = null
     private var lastLoadedWidthPx: Int = 0
+    private var measuredHeaderMailId: String? = null
+    private var measuredHeaderHeightPx: Int = 0
 
     val isCreated: Boolean get() = webView != null
     val loadedWidthPx: Int get() = lastLoadedWidthPx
@@ -440,7 +112,8 @@ class MailWebHost private constructor() {
                 domStorageEnabled = false
                 setGeolocationEnabled(false)
                 useWideViewPort = true
-                loadWithOverviewMode = true
+                // 保持文档 1:1 视口以对齐顶部原生标题占位；宽表格邮件改由正文内部 zoom 缩放。
+                loadWithOverviewMode = false
                 setSupportZoom(true)
                 builtInZoomControls = true
                 displayZoomControls = false
@@ -486,11 +159,39 @@ class MailWebHost private constructor() {
         if (container.width > 0) flushPendingIfReady(web, container.width)
     }
 
-    /** 容器拿到非零宽度后立刻派发挂起的加载请求。 */
+    /** 容器拿到非零宽度后尝试派发挂起的加载请求。 */
     internal fun onContainerWidth(container: TouchGatedFrameLayout, widthPx: Int) {
         if (widthPx <= 0) return
         val web = webView ?: return
         if (web.parent === container) flushPendingIfReady(web, widthPx)
+    }
+
+    /** 原生标题完成测量后回报高度，确保当前邮件的顶部占位与标题 1:1 精确对齐。 */
+    fun onHeaderMetrics(mailId: String, heightPx: Int) {
+        if (heightPx <= 0) return
+        measuredHeaderMailId = mailId
+        measuredHeaderHeightPx = heightPx
+        val web = webView ?: return
+        val width = web.width.takeIf { it > 0 } ?: (web.parent as? ViewGroup)?.width ?: 0
+        if (width > 0) flushPendingIfReady(web, width)
+    }
+
+    /** 在原生标题上直接拖动时，把位移交给 WebView 唯一滚动引擎。 */
+    fun scrollBy(dy: Int) {
+        val web = webView ?: return
+        if (dy == 0) return
+        if (dy > 0) {
+            if (web.canScrollVertically(1)) web.scrollBy(0, dy)
+        } else if (web.scrollY > 0) {
+            web.scrollBy(0, -minOf(web.scrollY, -dy))
+        }
+    }
+
+    /** 在原生标题上甩动时，把惯性速度直接交给 Chromium 原生滚动。 */
+    fun flingBy(velocityY: Int) {
+        val web = webView ?: return
+        if (velocityY == 0) return
+        web.flingScroll(0, velocityY)
     }
 
     /** 离开详情页或界面重建摘除时调用：归还 applicationContext，不销毁实例。 */
@@ -503,9 +204,10 @@ class MailWebHost private constructor() {
 
     /**
      * 载入安全 HTML，待第一屏实际绘制完成（postVisualStateCallback）后在主线程回调 [onFirstFrame]。
-     * 若容器尚未完成首次布局（宽度为 0），先记下请求，等 onSizeChanged 拿到宽度后再载。
+     * 若容器宽度或本封标题高度尚未测量，先记下请求，测量完成即刻派发。
      */
     fun load(
+        mailId: String,
         html: String,
         allowsImages: Boolean,
         loadToken: Long,
@@ -517,9 +219,9 @@ class MailWebHost private constructor() {
             return
         }
         activeToken = loadToken
-        val request = PendingLoad(html, allowsImages, loadToken, onFirstFrame)
+        val request = PendingLoad(mailId, html, allowsImages, loadToken, onFirstFrame)
         val width = web.width.takeIf { it > 0 } ?: (web.parent as? ViewGroup)?.width ?: 0
-        if (web.isAttachedToWindow && width > 0) {
+        if (canDispatch(web, request, width)) {
             pendingLoad = null
             dispatchLoad(web, request, width)
         } else {
@@ -532,6 +234,8 @@ class MailWebHost private constructor() {
         activeToken = -1L
         pendingLoad = null
         lastLoadedWidthPx = 0
+        measuredHeaderMailId = null
+        measuredHeaderHeightPx = 0
         val web = webView ?: return
         web.stopLoading()
         web.webViewClient = QuietClient
@@ -544,6 +248,8 @@ class MailWebHost private constructor() {
         activeToken = -1L
         pendingLoad = null
         lastLoadedWidthPx = 0
+        measuredHeaderMailId = null
+        measuredHeaderHeightPx = 0
         val web = webView ?: return
         webView = null
         web.stopLoading()
@@ -555,9 +261,15 @@ class MailWebHost private constructor() {
         web.destroy()
     }
 
+    private fun canDispatch(web: WebView, request: PendingLoad, widthPx: Int): Boolean =
+        web.isAttachedToWindow &&
+            widthPx > 0 &&
+            measuredHeaderMailId == request.mailId &&
+            measuredHeaderHeightPx > 0
+
     private fun flushPendingIfReady(web: WebView, widthPx: Int) {
         val queued = pendingLoad ?: return
-        if (!web.isAttachedToWindow || widthPx <= 0) return
+        if (!canDispatch(web, queued, widthPx)) return
         pendingLoad = null
         dispatchLoad(web, queued, widthPx)
     }
@@ -565,14 +277,23 @@ class MailWebHost private constructor() {
     private fun dispatchLoad(web: WebView, request: PendingLoad, widthPx: Int) {
         if (activeToken != request.loadToken) return
         lastLoadedWidthPx = widthPx
+        val density = web.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val headerSpacerDp = (measuredHeaderHeightPx / density).roundToInt()
+        val viewportWidthDp = (widthPx / density).roundToInt()
+        val wrapped = wrapMailHtml(
+            sanitizedHtml = request.html,
+            headerSpacerDp = headerSpacerDp,
+            viewportWidthDp = viewportWidthDp,
+        )
         web.stopLoading()
         web.settings.blockNetworkImage = !request.allowsImages
         web.setInitialScale(0)
         web.webViewClient = LoadClient(request.loadToken, request.onFirstFrame)
-        web.loadDataWithBaseURL(null, wrapMailHtml(request.html), "text/html", "utf-8", null)
+        web.loadDataWithBaseURL(null, wrapped, "text/html", "utf-8", null)
     }
 
     private data class PendingLoad(
+        val mailId: String,
         val html: String,
         val allowsImages: Boolean,
         val loadToken: Long,

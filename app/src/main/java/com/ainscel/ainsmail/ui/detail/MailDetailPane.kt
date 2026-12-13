@@ -4,9 +4,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,20 +24,26 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import kotlin.math.roundToInt
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.ui.mailbox.MailDetailUi
 import com.ainscel.ainsmail.ui.shell.LocalDetailFullscreen
@@ -48,6 +53,8 @@ import com.ainscel.ainsmail.ui.shell.MailChromeInset
 import com.ainscel.ainsmail.ui.shell.MailRoundButton
 import com.ainscel.ainsmail.ui.shell.SplitFullscreenButton
 import com.ainscel.ainsmail.ui.shell.holdWidthUntilSettled
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val DetailActionGap = 8.dp
 private const val MarkdownHandoffMs = 220
@@ -100,74 +107,73 @@ fun MailDetailPane(
         var fadedToken by remember(mailId) { mutableLongStateOf(-1L) }
         val handoffMarkdown = htmlReady?.handoffMarkdown?.takeIf { fadedToken != htmlReady.loadToken }
         val headerScroll = remember(mailId) { DetailHeaderScrollState() }
-        val scrollHostRef = remember { arrayOfNulls<TouchGatedFrameLayout>(1) }
-        val useLinkedHeader = showHtml || activeBody is ReaderBodyState.LoadingHtml
+        val showFloatingHeader = showHtml || activeBody is ReaderBodyState.LoadingHtml
+        val onHeaderHeight: (Int) -> Unit = { heightPx ->
+            if (heightPx > 0) {
+                headerScroll.updateHeaderHeight(heightPx)
+                webHost.onHeaderMetrics(mailId, heightPx)
+            }
+        }
 
-        LinkedHeaderBodyLayout(
-            scrollState = headerScroll,
-            enabled = useLinkedHeader,
-            header = {
-                if (useLinkedHeader) {
-                    val dragState = rememberDraggableState { delta ->
-                        scrollHostRef[0]?.dragFromHeader(-delta)
-                    }
-                    DetailHeaderBlock(
+        Box(Modifier.fillMaxSize().clipToBounds()) {
+            // 唯一 WebView 始终以 View.VISIBLE 占满全高度并作为唯一滚动引擎；
+            // HTML 顶部自带与原生标题 1:1 等高的占位，原生标题仅在绘制阶段按 scrollY 平移。
+            if (reader.webCreated && !detail.isSample) {
+                SingleWebViewSlot(
+                    webHost = webHost,
+                    interactive = showHtml && handoffMarkdown == null,
+                    headerScroll = headerScroll,
+                    onSettledWidthChanged = onSettledWidthChanged,
+                )
+            }
+            if (htmlReady == null) {
+                if (activeBody is ReaderBodyState.LoadingHtml) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background),
+                    )
+                } else {
+                    MarkdownOrStatusCover(
+                        mailId = mailId,
                         detail = detail,
                         hasFullscreenButton = fullscreen != null,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.background)
-                            .draggable(
-                                state = dragState,
-                                orientation = Orientation.Vertical,
-                                enabled = showHtml && handoffMarkdown == null,
-                                onDragStopped = { velocity ->
-                                    scrollHostRef[0]?.flingFromHeader(-velocity)
-                                },
-                            ),
+                        body = activeBody,
+                        bottomClearance = clearance,
+                        onHeaderHeight = onHeaderHeight,
                     )
                 }
-            },
-            body = {
-                Box(Modifier.fillMaxSize().clipToBounds()) {
-                    // 唯一 WebView 始终以 View.VISIBLE 位于底层；占满全高度，与原生标题联动滚动。
-                    if (reader.webCreated && !detail.isSample) {
-                        SingleWebViewSlot(
-                            webHost = webHost,
-                            interactive = showHtml && handoffMarkdown == null,
-                            headerScroll = headerScroll,
-                            onHostChanged = { scrollHostRef[0] = it },
-                            onSettledWidthChanged = onSettledWidthChanged,
-                        )
-                    }
-                    if (htmlReady == null) {
-                        if (activeBody is ReaderBodyState.LoadingHtml) {
-                            Box(
-                                Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.background),
-                            )
-                        } else {
-                            MarkdownOrStatusCover(
-                                mailId = mailId,
-                                detail = detail,
-                                hasFullscreenButton = fullscreen != null,
-                                body = activeBody,
-                                bottomClearance = clearance,
-                            )
-                        }
-                    } else if (handoffMarkdown != null) {
-                        FadingMarkdownCover(
-                            mailId = mailId,
-                            loadToken = htmlReady.loadToken,
-                            markdown = handoffMarkdown,
-                            bottomClearance = clearance,
-                            onFaded = { fadedToken = htmlReady.loadToken },
-                        )
-                    }
-                }
-            },
-        )
+            } else if (handoffMarkdown != null) {
+                val topOffset = with(LocalDensity.current) { headerScroll.headerHeightPx.toDp() }
+                FadingMarkdownCover(
+                    mailId = mailId,
+                    loadToken = htmlReady.loadToken,
+                    markdown = handoffMarkdown,
+                    bottomClearance = clearance,
+                    modifier = Modifier.padding(top = topOffset),
+                    onFaded = { fadedToken = htmlReady.loadToken },
+                )
+            }
+
+            if (showFloatingHeader) {
+                DetailHeaderBlock(
+                    mailId = mailId,
+                    detail = detail,
+                    hasFullscreenButton = fullscreen != null,
+                    onHeaderHeight = onHeaderHeight,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopStart)
+                        .graphicsLayer { translationY = -headerScroll.headerOffsetPx }
+                        .background(MaterialTheme.colorScheme.background)
+                        .forwardHeaderDragToWeb(
+                            enabled = showHtml && handoffMarkdown == null,
+                            onScrollBy = webHost::scrollBy,
+                            onFlingBy = webHost::flingBy,
+                        ),
+                )
+            }
+        }
 
         SplitFullscreenButton(
             modifier = Modifier
@@ -212,64 +218,36 @@ fun MailDetailPane(
     }
 }
 
-/**
- * 标题与正文的联动布局：
- * - [enabled] 为 true（原版式 / 加载态）时，Body 始终按全高度 H 测量一次，
- *   滚动过程只在 placement 阶段按 headerOffsetPx 平移，绝不重测 WebView；
- * - [enabled] 为 false（Markdown / 等待 / 失败态）时，标题直接随 Markdown 在同一 Scroll 中滚动。
- */
-@Composable
-private fun LinkedHeaderBodyLayout(
-    scrollState: DetailHeaderScrollState,
-    enabled: Boolean,
-    header: @Composable () -> Unit,
-    body: @Composable () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Layout(
-        contents = listOf(header, body),
-        modifier = modifier
-            .fillMaxSize()
-            .clipToBounds(),
-    ) { (headerMeasurables, bodyMeasurables), constraints ->
-        val width = constraints.maxWidth
-        val height = constraints.maxHeight
-        val headerPlaceables = headerMeasurables.map {
-            it.measure(constraints.copy(minWidth = width, maxWidth = width, minHeight = 0))
-        }
-        val headerHeight = if (enabled) headerPlaceables.maxOfOrNull { it.height } ?: 0 else 0
-        scrollState.updateHeaderHeight(headerHeight)
-        val bodyPlaceables = bodyMeasurables.map {
-            it.measure(
-                constraints.copy(
-                    minWidth = width,
-                    maxWidth = width,
-                    minHeight = height,
-                    maxHeight = height,
-                ),
-            )
-        }
-        layout(width, height) {
-            val offset = if (enabled) scrollState.headerOffsetPx.roundToInt() else 0
-            bodyPlaceables.forEach { it.placeRelative(0, headerHeight - offset) }
-            headerPlaceables.forEach { it.placeRelative(0, -offset) }
-        }
-    }
-}
-
 @Composable
 private fun DetailHeaderContent(
+    mailId: String,
     detail: MailDetailUi,
     hasFullscreenButton: Boolean,
+    onHeaderHeight: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val currentHeightCallback = rememberUpdatedState(onHeaderHeight)
+    val currentMailId = rememberUpdatedState(mailId)
+    var reportedMailId by remember { mutableStateOf<String?>(null) }
+    var reportedHeight by remember { mutableIntStateOf(0) }
     Column(
-        modifier.padding(
-            start = 20.dp,
-            end = 20.dp + if (hasFullscreenButton) MailCapsuleHeight else 0.dp,
-            top = 16.dp,
-            bottom = 16.dp,
-        ),
+        modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                val height = coords.size.height
+                val activeId = currentMailId.value
+                if (height > 0 && (reportedMailId != activeId || reportedHeight != height)) {
+                    reportedMailId = activeId
+                    reportedHeight = height
+                    currentHeightCallback.value(height)
+                }
+            }
+            .padding(
+                start = 20.dp,
+                end = 20.dp + if (hasFullscreenButton) MailCapsuleHeight else 0.dp,
+                top = 16.dp,
+                bottom = 16.dp,
+            ),
     ) {
         Text(text = detail.subject, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
@@ -287,13 +265,73 @@ private fun DetailHeaderContent(
 
 @Composable
 private fun DetailHeaderBlock(
+    mailId: String,
     detail: MailDetailUi,
     hasFullscreenButton: Boolean,
+    onHeaderHeight: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     SelectionContainer(modifier) {
-        DetailHeaderContent(detail = detail, hasFullscreenButton = hasFullscreenButton)
+        DetailHeaderContent(
+            mailId = mailId,
+            detail = detail,
+            hasFullscreenButton = hasFullscreenButton,
+            onHeaderHeight = onHeaderHeight,
+        )
     }
+}
+
+/**
+ * 在原生标题区直接上下滑动时，按窗口坐标计算稳定增量并交给 WebView 唯一滚动引擎，
+ * 避免节点自身随 graphicsLayer 平移导致的坐标反馈抖动；长按选词不受影响。
+ */
+@Composable
+private fun Modifier.forwardHeaderDragToWeb(
+    enabled: Boolean,
+    onScrollBy: (Int) -> Unit,
+    onFlingBy: (Int) -> Unit,
+): Modifier {
+    val coordsRef = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val currentScroll = rememberUpdatedState(onScrollBy)
+    val currentFling = rememberUpdatedState(onFlingBy)
+    return this
+        .onGloballyPositioned { coordsRef[0] = it }
+        .pointerInput(enabled) {
+            if (!enabled) return@pointerInput
+            val slop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val startPos = coordsRef[0]?.localToWindow(down.position) ?: down.position
+                var lastY = startPos.y
+                var dragging = false
+                val velocity = VelocityTracker()
+                velocity.addPosition(down.uptimeMillis, Offset(0f, startPos.y))
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        if (dragging) {
+                            val vy = -velocity.calculateVelocity().y
+                            currentFling.value(vy.roundToInt())
+                        }
+                        break
+                    }
+                    val currentPos = coordsRef[0]?.localToWindow(change.position) ?: change.position
+                    val dyTotal = currentPos.y - startPos.y
+                    val dxTotal = currentPos.x - startPos.x
+                    if (!dragging && abs(dyTotal) > slop && abs(dyTotal) > abs(dxTotal)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val deltaY = lastY - currentPos.y
+                        velocity.addPosition(change.uptimeMillis, Offset(0f, currentPos.y))
+                        change.consume()
+                        if (deltaY != 0f) currentScroll.value(deltaY.roundToInt())
+                    }
+                    lastY = currentPos.y
+                }
+            }
+        }
 }
 
 @Composable
@@ -301,12 +339,10 @@ private fun SingleWebViewSlot(
     webHost: MailWebHost,
     interactive: Boolean,
     headerScroll: DetailHeaderScrollState,
-    onHostChanged: (TouchGatedFrameLayout?) -> Unit,
     onSettledWidthChanged: (Int) -> Unit,
 ) {
     val splitResize = LocalSplitResize.current
     val currentWidthCallback = rememberUpdatedState(onSettledWidthChanged)
-    val currentHostCallback = rememberUpdatedState(onHostChanged)
     AndroidView(
         factory = { context ->
             TouchGatedFrameLayout(context).apply {
@@ -318,18 +354,15 @@ private fun SingleWebViewSlot(
                     }
                 }
                 webHost.attachTo(this, context, interactive = interactive)
-                currentHostCallback.value(this)
             }
         },
         update = { frame ->
             frame.headerScroll = headerScroll
             webHost.attachTo(frame, frame.context, interactive = interactive)
-            currentHostCallback.value(frame)
         },
         onRelease = { frame ->
             frame.onWidthChanged = null
             frame.headerScroll = null
-            currentHostCallback.value(null)
             webHost.detachFrom(frame)
         },
         modifier = Modifier
@@ -345,6 +378,7 @@ private fun MarkdownOrStatusCover(
     hasFullscreenButton: Boolean,
     body: ReaderBodyState,
     bottomClearance: Dp,
+    onHeaderHeight: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scroll = remember(mailId) { ScrollState(0) }
@@ -359,7 +393,12 @@ private fun MarkdownOrStatusCover(
                 .verticalScroll(scroll),
         ) {
             if (detail != null) {
-                DetailHeaderContent(detail = detail, hasFullscreenButton = hasFullscreenButton)
+                DetailHeaderContent(
+                    mailId = mailId,
+                    detail = detail,
+                    hasFullscreenButton = hasFullscreenButton,
+                    onHeaderHeight = onHeaderHeight,
+                )
             }
             Column(Modifier.padding(horizontal = 20.dp)) {
                 when (body) {
@@ -392,6 +431,7 @@ private fun FadingMarkdownCover(
     markdown: String,
     bottomClearance: Dp,
     onFaded: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val alpha = remember(mailId, loadToken) { Animatable(1f) }
     val currentOnFaded = rememberUpdatedState(onFaded)
@@ -405,7 +445,8 @@ private fun FadingMarkdownCover(
         hasFullscreenButton = false,
         body = ReaderBodyState.Markdown(markdown),
         bottomClearance = bottomClearance,
-        modifier = Modifier.graphicsLayer { this.alpha = alpha.value },
+        onHeaderHeight = {},
+        modifier = modifier.graphicsLayer { this.alpha = alpha.value },
     )
 }
 
