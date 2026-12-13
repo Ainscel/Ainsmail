@@ -2,7 +2,8 @@ package com.ainscel.ainsmail.data.classify
 
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
-import com.ainscel.ainsmail.model.TagCollectionMode
+import com.ainscel.ainsmail.model.TagCollectionConfig
+import com.ainscel.ainsmail.model.TagCollectionScheme
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -422,7 +423,9 @@ class MailClassificationPipelineTest {
         store.putMail(mail("m1", subject = "信1", timeMillis = 100L, bodyReady = true), markdown = "1")
         val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val prefsChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        val mode = AtomicReference(TagCollectionMode.BatchBootstrap)
+        val mode = AtomicReference(
+            TagCollectionConfig(enabled = true, scheme = TagCollectionScheme.BatchBootstrap),
+        )
         val bootstrapStarted = CompletableDeferred<Unit>()
         val allowBootstrapFinish = CompletableDeferred<Unit>()
         val classifyCalls = AtomicInteger(0)
@@ -439,12 +442,13 @@ class MailClassificationPipelineTest {
                 configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
                 configChanged = configChanged,
                 io = Dispatchers.Default,
-                collectionModeProvider = { mode.get() },
+                collectionConfigProvider = { mode.get() },
                 preferencesChanged = prefsChanged,
                 runAutoBootstrap = {
                     bootstrapStarted.complete(Unit)
                     allowBootstrapFinish.await()
-                    mode.set(TagCollectionMode.Off)
+                    // 仅关闭独立开关，保留方案 B 选中态。
+                    mode.set(TagCollectionConfig(enabled = false, scheme = TagCollectionScheme.BatchBootstrap))
                     prefsChanged.tryEmit(Unit)
                     TagAiActionResult.Bootstrapped(listOf("新词"))
                 },

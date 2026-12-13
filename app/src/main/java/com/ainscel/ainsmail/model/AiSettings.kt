@@ -11,16 +11,25 @@ const val AI_AUTO_CLASSIFY_LIMIT_DEFAULT = 30
 /** 方案 A 活跃+待定词总量达到此阈值后自动切回关闭态。 */
 const val AI_MODE_A_AUTO_CLOSE_THRESHOLD = 15
 
-/** 待定标签收集模式。 */
-enum class TagCollectionMode {
-    /** 关闭：常规分类与打标。 */
-    Off,
-
-    /** 方案 A：积极收集待定标签（逐封放宽新增限制，活跃+待定词足够时自动关闭）。 */
+/** 待定标签收集方案（方案 A 与方案 B 互斥）。 */
+enum class TagCollectionScheme {
+    /** 方案 A：积极收集待定标签（逐封放宽新增限制，活跃+待定词足够时自动关闭开关）。 */
     AggressivePerMail,
 
-    /** 方案 B：批量归纳建池（选中后暂停常规分类，待批量归纳出待定词池后自动恢复常规分类）。 */
+    /** 方案 B：批量归纳建池（开启时暂停常规分类，待批量归纳完成后自动关闭开关并恢复常规分类）。 */
     BatchBootstrap,
+}
+
+/** 待定标签收集配置：独立开关 [enabled] 与互斥方案 [scheme]。 */
+data class TagCollectionConfig(
+    val enabled: Boolean = true,
+    val scheme: TagCollectionScheme = TagCollectionScheme.AggressivePerMail,
+) {
+    val isAggressiveActive: Boolean
+        get() = enabled && scheme == TagCollectionScheme.AggressivePerMail
+
+    val isBootstrapPaused: Boolean
+        get() = enabled && scheme == TagCollectionScheme.BatchBootstrap
 }
 
 /** 单次模型调用返回的 Token 用量。 */

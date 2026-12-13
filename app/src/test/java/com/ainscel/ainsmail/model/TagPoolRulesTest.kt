@@ -382,4 +382,29 @@ class TagPoolRulesTest {
         assertEquals(listOf("AI"), plan.updatedMailTags["m2"])
         assertNull(plan.updatedMailTags["m3"])
     }
+
+    @Test
+    fun mailRetagReplacesOldTagsWithoutDoubleCountingKeptPendingWords() {
+        val catalog = TagCatalog(
+            listOf(
+                TagWord("Steam", MailType.Promo, TagPool.Pending, lastUsedAt = day(1), pendingCount = 1),
+                TagWord("AI", MailType.Important, TagPool.Stale, lastUsedAt = day(0)),
+            ),
+        )
+        // 旧标签 ["Steam", "旧杂词"] -> 新标签 ["steam", "AI", "新品"]：
+        // "Steam" 已在该信上，沿用原写法但不重复触发 pendingCount 加 1；"AI" 复活为活跃；"新品" 进待定。
+        val plan = planMailRetag(
+            catalog = catalog,
+            existingTags = listOf("Steam", "旧杂词"),
+            type = MailType.Promo,
+            rawTags = listOf("steam", "ai", "新品"),
+            mailTimeMillis = day(20),
+            nowMillis = day(21),
+        )
+        assertEquals(listOf("Steam", "AI", "新品"), plan.finalTags)
+        assertEquals(1, plan.catalog.find("Steam")?.pendingCount)
+        assertEquals(TagPool.Active, plan.catalog.find("AI")?.pool)
+        assertEquals(TagPool.Pending, plan.catalog.find("新品")?.pool)
+        assertEquals(setOf("AI", "新品"), plan.changedWords.map { it.name }.toSet())
+    }
 }

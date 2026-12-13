@@ -785,3 +785,13 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **动态并发、前 N 封窗口与方案 A/B 协同**：`MailClassificationPipeline` 支持 1～10 动态并发（默认 4）与收件箱最新 N 封窗口限流（可选 20/30/50/100/全部，默认 30；超窗邮件不自动请求也不显示「分类中」，点开仍可按需插队）；默认采用方案 A（活跃+待定满 15 词自动切回关闭），切换方案 B 时立即进入 `PausedForBootstrap` 暂停常规分类，待自动或手动批量归纳建池完成后自动恢复常规分类。
 - **标签池 AI 工具与原子近义词合并**：`TagPoolRules` 新增纯函数 `planDiscoveredPendingTags` 与 `planTagPoolMerge`（活跃 > 陈旧 > 待定，陈旧+待定合并复活为活跃，待定+待定计数累加满 4 自动晋升活跃，级联重写并去重邮件标签）；`MailDao` / `MailLocalStore` 补齐窗口查询、补标落库、新词入池与合并事务；新建 `TagPoolAiService` 并在设置「密钥」页与「标签」页接入完整交互。
 - 新增 `TagPoolAiServiceTest`，扩充 `ClassificationPromptTest`、`DeepSeekClassifierTest`、`TagPoolRulesTest`、`MailClassificationPipelineTest`、`MailboxReducerTest`；`:app:testDebugUnitTest`（166 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。
+
+
+## 2026-12-13 20:42
+
+优化 Task 4.3 标签收集交互：解耦独立收集开关与方案 A/B，并新增「最新邮件重新整理标签」。
+
+- **开关与方案 A/B 解耦**：`AiSettings` 拆分 `TagCollectionConfig(enabled, scheme)` 与 `TagCollectionScheme(AggressivePerMail, BatchBootstrap)`；`AiPreferences` 分别持久化开关与方案（兼容迁移旧键），方案 A 达量自动关闭或方案 B 归纳完成均仅关闭独立开关，保留用户所选方案；设置「标签」页改为顶部独立 `Switch` + 下方方案 A/B 互斥胶囊。
+- **消除方案 B 静默跳回困惑**：`TagPoolAiService` 暴露 `bootstrapRunning` 与 `bootstrapResults` 流，`TagSettingsViewModel` 实时订阅后台自动归纳进度与结果摘要，用户切换方案 B 时能直接看到「正在批量归纳…」及归纳出的新词清单。
+- **新增「最新邮件重新整理标签」**：`TagPoolRules` 新增 `planMailRetag`（保留原分类并按最新标签池替换旧标签，已留用标签不重复触发待定计次）；`MailDao` / `MailLocalStore` 补齐 `classifiedInboxMailsInWindow` 与原子事务 `commitRetagMail`；`TagPoolAiService` 抽离共享并发引擎 `runBatchTagPass` 供补打与重打复用；设置「标签」页增加带二次确认的「最新邮件重新整理标签」按钮。
+- 补充 `TagPoolRulesTest`、`TagPoolAiServiceTest`、`MailClassificationPipelineTest` 回归用例；`:app:testDebugUnitTest`（167 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。

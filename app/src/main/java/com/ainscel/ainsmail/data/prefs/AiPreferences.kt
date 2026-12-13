@@ -8,7 +8,8 @@ import com.ainscel.ainsmail.model.AI_CONCURRENCY_MAX
 import com.ainscel.ainsmail.model.AI_CONCURRENCY_MIN
 import com.ainscel.ainsmail.model.AI_MODE_A_AUTO_CLOSE_THRESHOLD
 import com.ainscel.ainsmail.model.TagCatalog
-import com.ainscel.ainsmail.model.TagCollectionMode
+import com.ainscel.ainsmail.model.TagCollectionConfig
+import com.ainscel.ainsmail.model.TagCollectionScheme
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TokenUsage
 import com.ainscel.ainsmail.model.TokenUsageStats
@@ -25,7 +26,7 @@ class AiPreferences(context: Context) {
 
     private val concurrencyFlow = MutableStateFlow(loadConcurrency())
     private val limitFlow = MutableStateFlow(loadAutoClassifyLimit())
-    private val modeFlow = MutableStateFlow(loadCollectionMode())
+    private val collectionFlow = MutableStateFlow(loadCollectionConfig())
     private val usageFlow = MutableStateFlow(loadTokenUsage())
 
     @Volatile
@@ -33,7 +34,7 @@ class AiPreferences(context: Context) {
 
     val concurrency: StateFlow<Int> = concurrencyFlow.asStateFlow()
     val autoClassifyLimit: StateFlow<Int> = limitFlow.asStateFlow()
-    val tagCollectionMode: StateFlow<TagCollectionMode> = modeFlow.asStateFlow()
+    val tagCollection: StateFlow<TagCollectionConfig> = collectionFlow.asStateFlow()
     val tokenUsage: StateFlow<TokenUsageStats> = usageFlow.asStateFlow()
 
     fun setConcurrency(value: Int) {
@@ -50,51 +51,41 @@ class AiPreferences(context: Context) {
         limitFlow.value = normalized
     }
 
-    /**
-     * 切换待定标签收集模式。
-     * 用户手动选回方案 A 时，若当时词量已经足够则不再立刻强关；若词量不足则重新启用达量自动关闭。
-     */
-    fun setTagCollectionMode(mode: TagCollectionMode, currentActiveAndPendingCount: Int? = null) {
-        val armAutoClose = when (mode) {
-            TagCollectionMode.AggressivePerMail ->
-                currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD
-            TagCollectionMode.Off,
-            TagCollectionMode.BatchBootstrap,
-            -> false
-        }
-        autoCloseModeAArmed = armAutoClose
-        prefs.edit()
-            .putString(KEY_COLLECTION_MODE, mode.name)
-            .putBoolean(KEY_AUTO_CLOSE_MODE_A, armAutoClose)
-            .apply()
-        if (modeFlow.value != mode) {
-            modeFlow.value = mode
-        }
+    /** 切换待定标签收集的独立开关，保留当前选中的方案 A 或方案 B。 */
+    fun setTagCollectionEnabled(enabled: Boolean, currentActiveAndPendingCount: Int? = null) {
+        val current = collectionFlow.value
+        val next = current.copy(enabled = enabled)
+        val armAutoClose = enabled &&
+            next.scheme == TagCollectionScheme.AggressivePerMail &&
+            (currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD)
+        persistCollection(next, armAutoClose)
     }
 
-    /** 方案 A 处于自动托管态且活跃+待定词数达到阈值时，自动关闭收集模式。 */
+    /** 切换方案 A / 方案 B（仅二者互斥，不改变当前开关状态）。 */
+    fun setTagCollectionScheme(scheme: TagCollectionScheme, currentActiveAndPendingCount: Int? = null) {
+        val current = collectionFlow.value
+        if (current.scheme == scheme) return
+        val next = current.copy(scheme = scheme)
+        val armAutoClose = next.enabled &&
+            scheme == TagCollectionScheme.AggressivePerMail &&
+            (currentActiveAndPendingCount == null || currentActiveAndPendingCount < AI_MODE_A_AUTO_CLOSE_THRESHOLD)
+        persistCollection(next, armAutoClose)
+    }
+
+    /** 方案 A 开启且处于自动托管态，当活跃+待定词数达到阈值时自动关闭开关（保留方案 A 选中态）。 */
     fun maybeAutoCloseModeA(catalog: TagCatalog): Boolean {
-        if (modeFlow.value != TagCollectionMode.AggressivePerMail || !autoCloseModeAArmed) return false
-        val count = activeAndPendingTagCount(catalog)
-        if (count < AI_MODE_A_AUTO_CLOSE_THRESHOLD) return false
-        autoCloseModeAArmed = false
-        prefs.edit()
-            .putString(KEY_COLLECTION_MODE, TagCollectionMode.Off.name)
-            .putBoolean(KEY_AUTO_CLOSE_MODE_A, false)
-            .apply()
-        modeFlow.value = TagCollectionMode.Off
+        val current = collectionFlow.value
+        if (!current.isAggressiveActive || !autoCloseModeAArmed) return false
+        if (activeAndPendingTagCount(catalog) < AI_MODE_A_AUTO_CLOSE_THRESHOLD) return false
+        persistCollection(current.copy(enabled = false), armAutoClose = false)
         return true
     }
 
-    /** 方案 B 批量归纳完成后自动切回关闭态，解除常规分类暂停。 */
+    /** 方案 B 批量归纳完成后自动关闭收集开关并解除常规分类暂停（保留方案 B 选中态）。 */
     fun completeBatchBootstrap() {
-        if (modeFlow.value != TagCollectionMode.BatchBootstrap) return
-        autoCloseModeAArmed = false
-        prefs.edit()
-            .putString(KEY_COLLECTION_MODE, TagCollectionMode.Off.name)
-            .putBoolean(KEY_AUTO_CLOSE_MODE_A, false)
-            .apply()
-        modeFlow.value = TagCollectionMode.Off
+        val current = collectionFlow.value
+        if (!current.isBootstrapPaused) return
+        persistCollection(current.copy(enabled = false), armAutoClose = false)
     }
 
     fun recordTokenUsage(usage: TokenUsage) {
@@ -126,6 +117,18 @@ class AiPreferences(context: Context) {
         }
     }
 
+    private fun persistCollection(config: TagCollectionConfig, armAutoClose: Boolean) {
+        autoCloseModeAArmed = armAutoClose
+        prefs.edit()
+            .putBoolean(KEY_COLLECTION_ENABLED, config.enabled)
+            .putString(KEY_COLLECTION_SCHEME, config.scheme.name)
+            .putBoolean(KEY_AUTO_CLOSE_MODE_A, armAutoClose)
+            .apply()
+        if (collectionFlow.value != config) {
+            collectionFlow.value = config
+        }
+    }
+
     private fun loadConcurrency(): Int =
         prefs.getInt(KEY_CONCURRENCY, AI_CONCURRENCY_DEFAULT).coerceIn(AI_CONCURRENCY_MIN, AI_CONCURRENCY_MAX)
 
@@ -134,11 +137,20 @@ class AiPreferences(context: Context) {
         return if (saved in AI_AUTO_CLASSIFY_LIMIT_OPTIONS) saved else AI_AUTO_CLASSIFY_LIMIT_DEFAULT
     }
 
-    private fun loadCollectionMode(): TagCollectionMode {
-        val saved = prefs.getString(KEY_COLLECTION_MODE, null)
-            ?: return TagCollectionMode.AggressivePerMail
-        return TagCollectionMode.entries.firstOrNull { it.name == saved }
-            ?: TagCollectionMode.AggressivePerMail
+    private fun loadCollectionConfig(): TagCollectionConfig {
+        if (prefs.contains(KEY_COLLECTION_ENABLED) || prefs.contains(KEY_COLLECTION_SCHEME)) {
+            val enabled = prefs.getBoolean(KEY_COLLECTION_ENABLED, true)
+            val schemeName = prefs.getString(KEY_COLLECTION_SCHEME, null)
+            val scheme = TagCollectionScheme.entries.firstOrNull { it.name == schemeName }
+                ?: TagCollectionScheme.AggressivePerMail
+            return TagCollectionConfig(enabled = enabled, scheme = scheme)
+        }
+        // 兼容旧版单键存储（Off / AggressivePerMail / BatchBootstrap）。
+        return when (prefs.getString(LEGACY_KEY_COLLECTION_MODE, null)) {
+            "Off" -> TagCollectionConfig(enabled = false, scheme = TagCollectionScheme.AggressivePerMail)
+            "BatchBootstrap" -> TagCollectionConfig(enabled = true, scheme = TagCollectionScheme.BatchBootstrap)
+            else -> TagCollectionConfig(enabled = true, scheme = TagCollectionScheme.AggressivePerMail)
+        }
     }
 
     private fun loadTokenUsage(): TokenUsageStats = TokenUsageStats(
@@ -153,7 +165,9 @@ class AiPreferences(context: Context) {
         private const val FILE = "ainsmail-ai"
         private const val KEY_CONCURRENCY = "concurrency"
         private const val KEY_AUTO_CLASSIFY_LIMIT = "auto_classify_limit"
-        private const val KEY_COLLECTION_MODE = "tag_collection_mode"
+        private const val KEY_COLLECTION_ENABLED = "tag_collection_enabled"
+        private const val KEY_COLLECTION_SCHEME = "tag_collection_scheme"
+        private const val LEGACY_KEY_COLLECTION_MODE = "tag_collection_mode"
         private const val KEY_AUTO_CLOSE_MODE_A = "auto_close_mode_a"
         private const val KEY_USAGE_REQUESTS = "usage_requests"
         private const val KEY_USAGE_PROMPT = "usage_prompt"

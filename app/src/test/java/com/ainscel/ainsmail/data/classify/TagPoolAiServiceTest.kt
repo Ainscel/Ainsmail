@@ -69,6 +69,12 @@ class TagPoolAiServiceTest {
         assertTrue(mutatedCatalog.get())
         assertEquals(listOf("Steam"), store.backfilled["m1"])
 
+        // 2.5 最新邮件重新整理标签（替换旧标签，保留原分类，按当前开关状态传 aggressiveTagging）
+        val retag = service.retagRecentMails()
+        assertEquals(TagAiActionResult.Retagged(updatedCount = 1, scannedCount = 1), retag)
+        assertEquals(listOf(true, false), aggressiveFlags)
+        assertEquals(listOf("Steam"), store.retagged["m2"])
+
         // 3. AI 智能整理近义词
         nextResponse = """
             {
@@ -87,6 +93,7 @@ class TagPoolAiServiceTest {
 
     private class FakeTagPoolAiStore : TagPoolAiStore {
         val backfilled = HashMap<String, List<String>>()
+        val retagged = HashMap<String, List<String>>()
 
         override suspend fun currentTagCatalog(): TagCatalog = TagCatalog(
             listOf(
@@ -103,10 +110,20 @@ class TagPoolAiServiceTest {
                 ClassifiableMail("m1", "a1", "Steam", "a@steam.com", "", "", "特卖", 100L, true) to MailType.Promo,
             )
 
+        override suspend fun classifiedInboxMailsInWindow(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> =
+            listOf(
+                ClassifiableMail("m2", "a1", "Steam", "a@steam.com", "", "", "老特卖", 90L, true) to MailType.Promo,
+            )
+
         override suspend fun readMarkdown(id: String): String = "特卖内容"
 
         override suspend fun commitBackfillTags(id: String, rawTags: List<String>, nowMillis: Long): Boolean {
             backfilled[id] = rawTags
+            return true
+        }
+
+        override suspend fun commitRetagMail(id: String, rawTags: List<String>, nowMillis: Long): Boolean {
+            retagged[id] = rawTags
             return true
         }
 

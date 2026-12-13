@@ -308,6 +308,65 @@ fun planModelClassification(
 }
 
 /**
+ * 重新整理单封已分类邮件的标签（替换旧标签，保留原分类）：
+ * - 已在该邮件上存在的标签沿用词池规范写法，不再重复触发 [recordTagUsage]（避免待定计数重复累加）。
+ * - 本次新打上的标签按邮件时间 [mailTimeMillis] 正常刷新词池。
+ */
+fun planMailRetag(
+    catalog: TagCatalog,
+    existingTags: List<String>,
+    type: MailType,
+    rawTags: List<String>,
+    mailTimeMillis: Long,
+    nowMillis: Long,
+): ModelClassificationPlan {
+    val previousByKey = HashMap<String, TagWord>(catalog.words.size * 2)
+    for (word in catalog.words) {
+        previousByKey[normalizeTagKey(word.name)] = word
+    }
+    val existingKeys = HashSet<String>(existingTags.size * 2)
+    for (tag in existingTags) {
+        val key = normalizeTagKey(tag)
+        if (key.isNotEmpty()) existingKeys.add(key)
+    }
+
+    val finalTags = ArrayList<String>(MAIL_TAG_LIMIT)
+    val seenKeys = HashSet<String>(MAIL_TAG_LIMIT * 2)
+    var current = catalog
+    for (raw in rawTags) {
+        if (finalTags.size >= MAIL_TAG_LIMIT) break
+        val cleaned = sanitizeTagName(raw)
+        val key = normalizeTagKey(cleaned)
+        if (key.isEmpty() || !seenKeys.add(key)) continue
+        if (key in existingKeys) {
+            finalTags.add(current.canonicalName(cleaned))
+        } else {
+            val usage = recordTagUsage(
+                catalog = current,
+                rawName = cleaned,
+                mailType = type,
+                eventTimeMillis = mailTimeMillis,
+                nowMillis = nowMillis,
+            )
+            val canonical = usage.canonicalName ?: continue
+            current = usage.catalog
+            finalTags.add(canonical)
+        }
+    }
+
+    val changedWords = ArrayList<TagWord>()
+    for (word in current.words) {
+        val key = normalizeTagKey(word.name)
+        if (previousByKey[key] != word) changedWords.add(word)
+    }
+    return ModelClassificationPlan(
+        finalTags = finalTags,
+        catalog = current,
+        changedWords = changedWords,
+    )
+}
+
+/**
  * 批量给邮件打标签的统一校验与规划（UI 归约与本地持久化共用，避免规则漂移）。
  */
 fun planBatchTagAddition(

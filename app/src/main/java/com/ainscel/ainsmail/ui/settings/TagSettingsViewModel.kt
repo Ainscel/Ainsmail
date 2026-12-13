@@ -8,16 +8,19 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.ainscel.ainsmail.model.AI_AUTO_CLASSIFY_LIMIT_DEFAULT
 import com.ainscel.ainsmail.model.AppliedTagMerge
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.ManualTagAddOutcome
 import com.ainscel.ainsmail.model.TagCatalog
-import com.ainscel.ainsmail.model.TagCollectionMode
+import com.ainscel.ainsmail.model.TagCollectionConfig
+import com.ainscel.ainsmail.model.TagCollectionScheme
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.ui.ShownTick
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
@@ -26,6 +29,7 @@ import kotlinx.coroutines.launch
 sealed interface TagAiOutcome {
     data class Bootstrapped(val addedNames: List<String>) : TagAiOutcome
     data class Backfilled(val taggedCount: Int, val scannedCount: Int) : TagAiOutcome
+    data class Retagged(val updatedCount: Int, val scannedCount: Int) : TagAiOutcome
     data class Organized(val merges: List<AppliedTagMerge>) : TagAiOutcome
     data object NothingToProcess : TagAiOutcome
     data object MissingApiKey : TagAiOutcome
@@ -38,6 +42,7 @@ sealed interface TagAiOutcome {
 enum class TagAiBusyAction {
     Bootstrap,
     Backfill,
+    Retag,
     Organize,
 }
 
@@ -47,10 +52,15 @@ class TagSettingsPort(
     val ensureSeeded: suspend () -> Unit,
     val addWord: suspend (String, MailType, TagPool) -> ManualTagAddOutcome,
     val deleteWord: suspend (String) -> Boolean,
-    val observeCollectionMode: () -> Flow<TagCollectionMode> = { flowOf(TagCollectionMode.Off) },
-    val setCollectionMode: (TagCollectionMode, Int) -> Unit = { _, _ -> },
+    val observeCollectionConfig: () -> Flow<TagCollectionConfig> = { flowOf(TagCollectionConfig(enabled = false)) },
+    val observeSampleLimit: () -> Flow<Int> = { flowOf(AI_AUTO_CLASSIFY_LIMIT_DEFAULT) },
+    val observeBootstrapRunning: () -> Flow<Boolean> = { flowOf(false) },
+    val observeBootstrapOutcome: () -> Flow<TagAiOutcome> = { emptyFlow() },
+    val setCollectionEnabled: (Boolean, Int) -> Unit = { _, _ -> },
+    val setCollectionScheme: (TagCollectionScheme, Int) -> Unit = { _, _ -> },
     val runBootstrap: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
     val runBackfill: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
+    val runRetag: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
     val runOrganize: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
 )
 
@@ -82,14 +92,19 @@ data class TagSettingsUiState(
     val pendingWords: List<TagWord> = emptyList(),
     val staleWords: List<TagWord> = emptyList(),
     val activeAndPendingCount: Int = 0,
-    val collectionMode: TagCollectionMode = TagCollectionMode.AggressivePerMail,
+    val collection: TagCollectionConfig = TagCollectionConfig(),
+    val effectiveSampleLimit: Int = AI_AUTO_CLASSIFY_LIMIT_DEFAULT,
     val aiBusyAction: TagAiBusyAction? = null,
+    val autoBootstrapRunning: Boolean = false,
     val lastAiOutcome: TagAiOutcome? = null,
     val addingPool: TagPool? = null,
     val saving: Boolean = false,
     val addError: TagAddError? = null,
     val notice: TagSettingsNotice? = null,
-)
+) {
+    val activeBusyAction: TagAiBusyAction?
+        get() = aiBusyAction ?: if (autoBootstrapRunning) TagAiBusyAction.Bootstrap else null
+}
 
 class TagSettingsViewModel(
     private val port: TagSettingsPort,
@@ -118,9 +133,35 @@ class TagSettingsViewModel(
             }
         }
         viewModelScope.launch {
-            port.observeCollectionMode().collect { mode ->
-                if (state.collectionMode != mode) {
-                    state = state.copy(collectionMode = mode)
+            port.observeCollectionConfig().collect { config ->
+                if (state.collection != config) {
+                    state = state.copy(collection = config)
+                }
+            }
+        }
+        viewModelScope.launch {
+            port.observeSampleLimit().collect { limit ->
+                val effective = if (limit > 0) limit.coerceAtMost(60) else 50
+                if (state.effectiveSampleLimit != effective) {
+                    state = state.copy(effectiveSampleLimit = effective)
+                }
+            }
+        }
+        viewModelScope.launch {
+            port.observeBootstrapRunning().collect { running ->
+                if (state.autoBootstrapRunning != running) {
+                    state = state.copy(autoBootstrapRunning = running)
+                }
+            }
+        }
+        viewModelScope.launch {
+            port.observeBootstrapOutcome().collect { outcome ->
+                // 后台自动归纳完成时同步展示摘要与提示，避免开关自动回落让用户不知情。
+                if (state.aiBusyAction != TagAiBusyAction.Bootstrap) {
+                    state = state.copy(
+                        lastAiOutcome = outcome,
+                        notice = TagSettingsNotice.AiResult(++nextTick, outcome),
+                    )
                 }
             }
         }
@@ -128,19 +169,26 @@ class TagSettingsViewModel(
 
     fun claimNoticeTick(tick: Long): Boolean = shownNotice.claim(tick)
 
-    fun selectCollectionMode(mode: TagCollectionMode) {
-        if (state.collectionMode == mode) return
-        port.setCollectionMode(mode, state.activeAndPendingCount)
+    fun setCollectionEnabled(enabled: Boolean) {
+        if (state.collection.enabled == enabled) return
+        port.setCollectionEnabled(enabled, state.activeAndPendingCount)
+    }
+
+    fun selectCollectionScheme(scheme: TagCollectionScheme) {
+        if (state.collection.scheme == scheme) return
+        port.setCollectionScheme(scheme, state.activeAndPendingCount)
     }
 
     fun runBootstrap() = runAiAction(TagAiBusyAction.Bootstrap, port.runBootstrap)
 
     fun runBackfill() = runAiAction(TagAiBusyAction.Backfill, port.runBackfill)
 
+    fun runRetag() = runAiAction(TagAiBusyAction.Retag, port.runRetag)
+
     fun runOrganize() = runAiAction(TagAiBusyAction.Organize, port.runOrganize)
 
     private fun runAiAction(action: TagAiBusyAction, block: suspend () -> TagAiOutcome) {
-        if (state.aiBusyAction != null) return
+        if (state.activeBusyAction != null) return
         state = state.copy(aiBusyAction = action)
         viewModelScope.launch {
             try {

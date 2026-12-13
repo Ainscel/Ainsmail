@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,20 +45,23 @@ import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.model.AI_MODE_A_AUTO_CLOSE_THRESHOLD
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TAG_PENDING_PROMOTE_COUNT
-import com.ainscel.ainsmail.model.TagCollectionMode
+import com.ainscel.ainsmail.model.TagCollectionConfig
+import com.ainscel.ainsmail.model.TagCollectionScheme
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.ui.title
 
-/** 设置 -> 标签栏目：待定标签收集模式、AI 近义词整理，以及按类型管理活跃、待定、陈旧三个池。 */
+/** 设置 -> 标签栏目：待定标签收集（独立开关 + 方案 A/B 互斥）、AI 重打标与近义词整理，以及五类三池管理。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TagSettings(
     state: TagSettingsUiState,
     onSelectType: (MailType) -> Unit,
-    onSelectCollectionMode: (TagCollectionMode) -> Unit,
+    onSetCollectionEnabled: (Boolean) -> Unit,
+    onSelectCollectionScheme: (TagCollectionScheme) -> Unit,
     onRunBootstrap: () -> Unit,
     onRunBackfill: () -> Unit,
+    onRunRetag: () -> Unit,
     onRunOrganize: () -> Unit,
     onOpenAddDialog: (TagPool) -> Unit,
     onDismissAddDialog: () -> Unit,
@@ -71,6 +75,7 @@ fun TagSettings(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var deletingWordName by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmRetag by rememberSaveable { mutableStateOf(false) }
 
     val noticeText = state.notice?.let { noticeMessage(it) }
     LaunchedEffect(state.notice?.tick) {
@@ -90,13 +95,15 @@ fun TagSettings(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 TagAiToolsSection(
-                    mode = state.collectionMode,
+                    collection = state.collection,
                     activeAndPendingCount = state.activeAndPendingCount,
-                    busyAction = state.aiBusyAction,
+                    busyAction = state.activeBusyAction,
                     lastOutcome = state.lastAiOutcome,
-                    onSelectMode = onSelectCollectionMode,
+                    onSetEnabled = onSetCollectionEnabled,
+                    onSelectScheme = onSelectCollectionScheme,
                     onRunBootstrap = onRunBootstrap,
                     onRunBackfill = onRunBackfill,
+                    onRequestRetag = { confirmRetag = true },
                     onRunOrganize = onRunOrganize,
                 )
 
@@ -179,18 +186,46 @@ fun TagSettings(
             },
         )
     }
+
+    if (confirmRetag) {
+        AlertDialog(
+            onDismissRequest = { confirmRetag = false },
+            title = { Text(stringResource(R.string.settings_tags_retag_title)) },
+            text = {
+                Text(stringResource(R.string.settings_tags_retag_body, state.effectiveSampleLimit))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRetag = false
+                        onRunRetag()
+                    },
+                    enabled = state.activeBusyAction == null,
+                ) {
+                    Text(stringResource(R.string.settings_tags_retag_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRetag = false }) {
+                    Text(stringResource(R.string.list_cancel))
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TagAiToolsSection(
-    mode: TagCollectionMode,
+    collection: TagCollectionConfig,
     activeAndPendingCount: Int,
     busyAction: TagAiBusyAction?,
     lastOutcome: TagAiOutcome?,
-    onSelectMode: (TagCollectionMode) -> Unit,
+    onSetEnabled: (Boolean) -> Unit,
+    onSelectScheme: (TagCollectionScheme) -> Unit,
     onRunBootstrap: () -> Unit,
     onRunBackfill: () -> Unit,
+    onRequestRetag: () -> Unit,
     onRunOrganize: () -> Unit,
 ) {
     Surface(
@@ -202,38 +237,47 @@ private fun TagAiToolsSection(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = stringResource(R.string.settings_tags_ai_section),
-                style = MaterialTheme.typography.titleSmall,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_tags_ai_section),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = collection.enabled,
+                    onCheckedChange = onSetEnabled,
+                )
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 FilterChip(
-                    selected = mode == TagCollectionMode.AggressivePerMail,
-                    onClick = { onSelectMode(TagCollectionMode.AggressivePerMail) },
+                    selected = collection.scheme == TagCollectionScheme.AggressivePerMail,
+                    onClick = { onSelectScheme(TagCollectionScheme.AggressivePerMail) },
                     label = { Text(stringResource(R.string.settings_tags_mode_a)) },
                 )
                 FilterChip(
-                    selected = mode == TagCollectionMode.BatchBootstrap,
-                    onClick = { onSelectMode(TagCollectionMode.BatchBootstrap) },
+                    selected = collection.scheme == TagCollectionScheme.BatchBootstrap,
+                    onClick = { onSelectScheme(TagCollectionScheme.BatchBootstrap) },
                     label = { Text(stringResource(R.string.settings_tags_mode_b)) },
                 )
-                FilterChip(
-                    selected = mode == TagCollectionMode.Off,
-                    onClick = { onSelectMode(TagCollectionMode.Off) },
-                    label = { Text(stringResource(R.string.settings_tags_mode_off)) },
-                )
             }
-            val modeHint = when (mode) {
-                TagCollectionMode.AggressivePerMail -> stringResource(
+            val schemeLabel = when (collection.scheme) {
+                TagCollectionScheme.AggressivePerMail -> stringResource(R.string.settings_tags_mode_a)
+                TagCollectionScheme.BatchBootstrap -> stringResource(R.string.settings_tags_mode_b)
+            }
+            val modeHint = when {
+                !collection.enabled -> stringResource(R.string.settings_tags_mode_off_hint, schemeLabel)
+                collection.scheme == TagCollectionScheme.AggressivePerMail -> stringResource(
                     R.string.settings_tags_mode_a_hint,
                     activeAndPendingCount,
                     AI_MODE_A_AUTO_CLOSE_THRESHOLD,
                 )
-                TagCollectionMode.BatchBootstrap -> stringResource(R.string.settings_tags_mode_b_hint)
-                TagCollectionMode.Off -> stringResource(R.string.settings_tags_mode_off_hint)
+                else -> stringResource(R.string.settings_tags_mode_b_hint)
             }
             Text(
                 text = modeHint,
@@ -245,7 +289,7 @@ private fun TagAiToolsSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (mode == TagCollectionMode.BatchBootstrap) {
+                if (collection.scheme == TagCollectionScheme.BatchBootstrap) {
                     FilledTonalButton(
                         onClick = onRunBootstrap,
                         enabled = busyAction == null,
@@ -260,21 +304,34 @@ private fun TagAiToolsSection(
                             ),
                         )
                     }
-                } else {
-                    FilledTonalButton(
-                        onClick = onRunBackfill,
-                        enabled = busyAction == null,
-                    ) {
-                        Text(
-                            stringResource(
-                                if (busyAction == TagAiBusyAction.Backfill) {
-                                    R.string.settings_tags_action_backfill_busy
-                                } else {
-                                    R.string.settings_tags_action_backfill
-                                },
-                            ),
-                        )
-                    }
+                }
+                FilledTonalButton(
+                    onClick = onRunBackfill,
+                    enabled = busyAction == null,
+                ) {
+                    Text(
+                        stringResource(
+                            if (busyAction == TagAiBusyAction.Backfill) {
+                                R.string.settings_tags_action_backfill_busy
+                            } else {
+                                R.string.settings_tags_action_backfill
+                            },
+                        ),
+                    )
+                }
+                OutlinedButton(
+                    onClick = onRequestRetag,
+                    enabled = busyAction == null,
+                ) {
+                    Text(
+                        stringResource(
+                            if (busyAction == TagAiBusyAction.Retag) {
+                                R.string.settings_tags_action_retag_busy
+                            } else {
+                                R.string.settings_tags_action_retag
+                            },
+                        ),
+                    )
                 }
                 OutlinedButton(
                     onClick = onRunOrganize,
@@ -479,6 +536,11 @@ private fun aiOutcomeMessage(outcome: TagAiOutcome): String = when (outcome) {
     is TagAiOutcome.Backfilled -> stringResource(
         R.string.settings_tags_ai_backfill_done,
         outcome.taggedCount,
+        outcome.scannedCount,
+    )
+    is TagAiOutcome.Retagged -> stringResource(
+        R.string.settings_tags_ai_retag_done,
+        outcome.updatedCount,
         outcome.scannedCount,
     )
     is TagAiOutcome.Organized -> if (outcome.merges.isEmpty()) {

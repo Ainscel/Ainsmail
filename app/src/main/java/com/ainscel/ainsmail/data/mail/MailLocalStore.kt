@@ -19,6 +19,7 @@ import com.ainscel.ainsmail.model.addManualTag
 import com.ainscel.ainsmail.model.normalizeTagKey
 import com.ainscel.ainsmail.model.planBatchTagAddition
 import com.ainscel.ainsmail.model.planDiscoveredPendingTags
+import com.ainscel.ainsmail.model.planMailRetag
 import com.ainscel.ainsmail.model.planModelClassification
 import com.ainscel.ainsmail.model.planTagPoolMerge
 import com.ainscel.ainsmail.model.sanitizeTagName
@@ -383,6 +384,49 @@ class MailLocalStore(
                     tagWords = plan.changedWords.map { it.toEntity() },
                 )
             }
+        }
+    }
+
+    /** 最新邮件重新整理标签：查询最近 N 封收件箱中已分类且正文已洗好的邮件（含已有标签与无标签）。 */
+    suspend fun classifiedInboxMailsInWindow(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> = withContext(io) {
+        dao.classifiedInboxHeadersInWindow(
+            inboxFolder = RemoteFolder.Inbox.name,
+            windowLimit = windowLimit.coerceAtLeast(1),
+        ).mapNotNull { row ->
+            val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() } ?: return@mapNotNull null
+            row.toClassifiableMail() to type
+        }
+    }
+
+    /** 最新邮件重新整理标签落库：保留原分类不变，按最新词池替换标签列并仅对新增标签刷新词池。 */
+    suspend fun commitRetagMail(
+        id: String,
+        rawTags: List<String>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean = writes.withLock {
+        withContext(io) {
+            val row = dao.findHeader(id) ?: return@withContext false
+            if (row.locallyDeleted || row.remoteFolder != RemoteFolder.Inbox.name) {
+                return@withContext false
+            }
+            val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
+                ?: return@withContext false
+            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            val catalog = loadCatalogUnlocked()
+            val existingTags = decodeTagNames(row.tagNamesCsv)
+            val plan = planMailRetag(
+                catalog = catalog,
+                existingTags = existingTags,
+                type = type,
+                rawTags = rawTags,
+                mailTimeMillis = row.timeMillis,
+                nowMillis = nowMillis,
+            )
+            dao.commitRetagMail(
+                id = id,
+                tagNamesCsv = encodeTagNames(plan.finalTags),
+                tagWords = plan.changedWords.map { it.toEntity() },
+            )
         }
     }
 

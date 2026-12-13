@@ -9,7 +9,7 @@ import com.ainscel.ainsmail.model.AI_CONCURRENCY_MAX
 import com.ainscel.ainsmail.model.AI_CONCURRENCY_MIN
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
-import com.ainscel.ainsmail.model.TagCollectionMode
+import com.ainscel.ainsmail.model.TagCollectionConfig
 import com.ainscel.ainsmail.security.SecretStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -85,7 +85,7 @@ class MailClassificationPipeline(
     private val io: CoroutineDispatcher,
     private val concurrencyProvider: () -> Int = { AI_CONCURRENCY_DEFAULT },
     private val autoClassifyLimitProvider: () -> Int = { 0 },
-    private val collectionModeProvider: () -> TagCollectionMode = { TagCollectionMode.Off },
+    private val collectionConfigProvider: () -> TagCollectionConfig = { TagCollectionConfig(enabled = false) },
     private val preferencesChanged: Flow<Unit> = emptyFlow(),
     private val runAutoBootstrap: (suspend () -> TagAiActionResult)? = null,
     private val onAfterCommit: suspend (TagCatalog) -> Unit = {},
@@ -243,7 +243,7 @@ class MailClassificationPipeline(
 
     private suspend fun onPreferencesUpdated() {
         stateLock.withLock {
-            if (collectionModeProvider() == TagCollectionMode.BatchBootstrap) {
+            if (collectionConfigProvider().isBootstrapPaused) {
                 autoBootstrapAttempted = false
             }
             publishSnapshotUnlocked()
@@ -278,14 +278,14 @@ class MailClassificationPipeline(
             val needConfig = stateLock.withLock { configDirty }
             if (needConfig) refreshConfig()
 
-            val mode = collectionModeProvider()
+            val collection = collectionConfigProvider()
             val gate = stateLock.withLock {
                 pruneFinishedWorkersUnlocked()
                 publishSnapshotUnlocked()
                 GateState(
                     runnable = !paused && online && hasApiKey && haltedReason == null,
-                    bootstrapMode = mode == TagCollectionMode.BatchBootstrap,
-                    needAutoBootstrap = mode == TagCollectionMode.BatchBootstrap && !autoBootstrapAttempted,
+                    bootstrapMode = collection.isBootstrapPaused,
+                    needAutoBootstrap = collection.isBootstrapPaused && !autoBootstrapAttempted,
                     launchGen = configGeneration,
                 )
             }
@@ -329,6 +329,7 @@ class MailClassificationPipeline(
                             continue
                         }
                         is TagAiActionResult.Backfilled,
+                        is TagAiActionResult.Retagged,
                         is TagAiActionResult.Organized,
                         -> Unit
                     }
@@ -384,7 +385,7 @@ class MailClassificationPipeline(
                         if (inFlight.size >= currentLimit) break
                         if (mail.id in inFlight) continue
                         if (paused || !online || !hasApiKey || haltedReason != null) break
-                        if (collectionModeProvider() == TagCollectionMode.BatchBootstrap) break
+                        if (collectionConfigProvider().isBootstrapPaused) break
                         inFlight[mail.id] = workerScope.launch(io) {
                             runWorker(mail, launchGen)
                         }
@@ -489,7 +490,7 @@ class MailClassificationPipeline(
                 timeMillis = fresh.timeMillis,
                 markdown = markdown,
                 catalog = catalog,
-                aggressiveTagging = collectionModeProvider() == TagCollectionMode.AggressivePerMail,
+                aggressiveTagging = collectionConfigProvider().isAggressiveActive,
             )
             when (val result = classifier.classify(input)) {
                 is ClassificationResult.Ok -> {
@@ -605,7 +606,7 @@ class MailClassificationPipeline(
         val status = when {
             !hasApiKey -> ClassificationStatus.Unconfigured
             haltedReason != null -> ClassificationStatus.Halted(haltedReason!!)
-            collectionModeProvider() == TagCollectionMode.BatchBootstrap -> ClassificationStatus.PausedForBootstrap
+            collectionConfigProvider().isBootstrapPaused -> ClassificationStatus.PausedForBootstrap
             else -> ClassificationStatus.Active
         }
         val parked = if (mailFailures.isEmpty()) {
@@ -715,13 +716,13 @@ fun createMailClassificationPipeline(
     io = io,
     concurrencyProvider = { aiPrefs.concurrency.value },
     autoClassifyLimitProvider = { aiPrefs.autoClassifyLimit.value },
-    collectionModeProvider = { aiPrefs.tagCollectionMode.value },
+    collectionConfigProvider = { aiPrefs.tagCollection.value },
     preferencesChanged = merge(
         aiPrefs.concurrency.asUnitSignal(),
         aiPrefs.autoClassifyLimit.asUnitSignal(),
-        aiPrefs.tagCollectionMode.asUnitSignal(),
+        aiPrefs.tagCollection.asUnitSignal(),
     ),
-    runAutoBootstrap = tagAiService::bootstrapPendingTags,
+    runAutoBootstrap = { tagAiService.bootstrapPendingTags(emitEvent = true) },
     onAfterCommit = { catalog -> aiPrefs.maybeAutoCloseModeA(catalog) },
 )
 

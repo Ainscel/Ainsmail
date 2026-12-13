@@ -372,6 +372,46 @@ interface MailDao {
         return true
     }
 
+    @Query(
+        """
+        SELECT * FROM (
+            SELECT * FROM mail_headers
+            WHERE remoteFolder = :inboxFolder AND locallyDeleted = 0
+            ORDER BY timeMillis DESC
+            LIMIT :windowLimit
+        )
+        WHERE typeName IS NOT NULL
+          AND bodyProcessedAt IS NOT NULL
+          AND bodyRelativePath != ''
+        ORDER BY timeMillis DESC
+        """,
+    )
+    suspend fun classifiedInboxHeadersInWindow(
+        inboxFolder: String,
+        windowLimit: Int,
+    ): List<MailHeaderEntity>
+
+    @Query(
+        """
+        UPDATE mail_headers
+        SET tagNamesCsv = :tagNamesCsv
+        WHERE id = :id AND locallyDeleted = 0
+        """,
+    )
+    suspend fun updateActiveMailTags(id: String, tagNamesCsv: String): Int
+
+    @Transaction
+    suspend fun commitRetagMail(
+        id: String,
+        tagNamesCsv: String,
+        tagWords: List<TagWordEntity>,
+    ): Boolean {
+        val updated = updateActiveMailTags(id, tagNamesCsv)
+        if (updated <= 0) return false
+        if (tagWords.isNotEmpty()) upsertTagWords(tagWords)
+        return true
+    }
+
     @Transaction
     suspend fun commitTagPoolMerge(
         upserts: List<TagWordEntity>,

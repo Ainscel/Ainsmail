@@ -117,9 +117,11 @@ fun SettingsSectionPane(
             TagSettings(
                 state = model.state,
                 onSelectType = model::selectType,
-                onSelectCollectionMode = model::selectCollectionMode,
+                onSetCollectionEnabled = model::setCollectionEnabled,
+                onSelectCollectionScheme = model::selectCollectionScheme,
                 onRunBootstrap = model::runBootstrap,
                 onRunBackfill = model::runBackfill,
+                onRunRetag = model::runRetag,
                 onRunOrganize = model::runOrganize,
                 onOpenAddDialog = model::openAddDialog,
                 onDismissAddDialog = model::dismissAddDialog,

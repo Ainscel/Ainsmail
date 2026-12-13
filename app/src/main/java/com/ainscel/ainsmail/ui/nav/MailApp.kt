@@ -70,6 +70,7 @@ import com.ainscel.ainsmail.ui.shell.isWideWindow
 import com.ainscel.ainsmail.ui.shell.rememberSplitFraction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 
 @Composable
 fun MailApp(
@@ -123,12 +124,19 @@ fun MailApp(
             ensureSeeded = { mailStore.ensureTagCatalogSeededAndSweep() },
             addWord = { raw, type, pool -> mailStore.addManualTagWord(raw, type, pool) },
             deleteWord = mailStore::deleteManualTagWord,
-            observeCollectionMode = { aiPrefs.tagCollectionMode },
-            setCollectionMode = { mode, activeAndPending ->
-                aiPrefs.setTagCollectionMode(mode, activeAndPending)
+            observeCollectionConfig = { aiPrefs.tagCollection },
+            observeSampleLimit = { aiPrefs.autoClassifyLimit },
+            observeBootstrapRunning = { tagAiService.bootstrapRunning },
+            observeBootstrapOutcome = { tagAiService.bootstrapResults.map { it.toUiOutcome() } },
+            setCollectionEnabled = { enabled, activeAndPending ->
+                aiPrefs.setTagCollectionEnabled(enabled, activeAndPending)
             },
-            runBootstrap = { tagAiService.bootstrapPendingTags().toUiOutcome() },
+            setCollectionScheme = { scheme, activeAndPending ->
+                aiPrefs.setTagCollectionScheme(scheme, activeAndPending)
+            },
+            runBootstrap = { tagAiService.bootstrapPendingTags(emitEvent = false).toUiOutcome() },
             runBackfill = { tagAiService.backfillUntaggedMails().toUiOutcome() },
+            runRetag = { tagAiService.retagRecentMails().toUiOutcome() },
             runOrganize = { tagAiService.organizeTagPool().toUiOutcome() },
         )
     }
@@ -393,6 +401,7 @@ private fun HaltReason.toKind(): ClassificationHaltKind? = when (this) {
 private fun TagAiActionResult.toUiOutcome(): TagAiOutcome = when (this) {
     is TagAiActionResult.Bootstrapped -> TagAiOutcome.Bootstrapped(addedNames)
     is TagAiActionResult.Backfilled -> TagAiOutcome.Backfilled(taggedCount, scannedCount)
+    is TagAiActionResult.Retagged -> TagAiOutcome.Retagged(updatedCount, scannedCount)
     is TagAiActionResult.Organized -> TagAiOutcome.Organized(merges)
     TagAiActionResult.NothingToProcess -> TagAiOutcome.NothingToProcess
     is TagAiActionResult.Failed -> when (haltReason) {
