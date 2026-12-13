@@ -8,22 +8,50 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.ainscel.ainsmail.model.AppliedTagMerge
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.ManualTagAddOutcome
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagCollectionMode
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.ui.ShownTick
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
-/** 标签管理页与本地库的轻量端口，不把 Room / DAO 泄漏进 UI 包。 */
+/** 标签 AI 操作向设置页暴露的精简结果，避免把数据层分类器类型泄漏进 UI 包。 */
+@Immutable
+sealed interface TagAiOutcome {
+    data class Bootstrapped(val addedNames: List<String>) : TagAiOutcome
+    data class Backfilled(val taggedCount: Int, val scannedCount: Int) : TagAiOutcome
+    data class Organized(val merges: List<AppliedTagMerge>) : TagAiOutcome
+    data object NothingToProcess : TagAiOutcome
+    data object MissingApiKey : TagAiOutcome
+    data object AuthInvalid : TagAiOutcome
+    data object InsufficientBalance : TagAiOutcome
+    data object BadModel : TagAiOutcome
+    data object Failed : TagAiOutcome
+}
+
+enum class TagAiBusyAction {
+    Bootstrap,
+    Backfill,
+    Organize,
+}
+
+/** 标签管理页与本地库/AI 服务的轻量端口，不把 Room / DeepSeek 类型泄漏进 UI 包。 */
 class TagSettingsPort(
     val observeCatalog: () -> Flow<TagCatalog>,
     val ensureSeeded: suspend () -> Unit,
     val addWord: suspend (String, MailType, TagPool) -> ManualTagAddOutcome,
     val deleteWord: suspend (String) -> Boolean,
+    val observeCollectionMode: () -> Flow<TagCollectionMode> = { flowOf(TagCollectionMode.Off) },
+    val setCollectionMode: (TagCollectionMode, Int) -> Unit = { _, _ -> },
+    val runBootstrap: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
+    val runBackfill: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
+    val runOrganize: suspend () -> TagAiOutcome = { TagAiOutcome.NothingToProcess },
 )
 
 @Immutable
@@ -44,6 +72,7 @@ sealed interface TagSettingsNotice {
     data class Added(override val tick: Long, val name: String) : TagSettingsNotice
     data class Deleted(override val tick: Long, val name: String) : TagSettingsNotice
     data class Failed(override val tick: Long) : TagSettingsNotice
+    data class AiResult(override val tick: Long, val outcome: TagAiOutcome) : TagSettingsNotice
 }
 
 @Immutable
@@ -52,6 +81,10 @@ data class TagSettingsUiState(
     val activeWords: List<TagWord> = emptyList(),
     val pendingWords: List<TagWord> = emptyList(),
     val staleWords: List<TagWord> = emptyList(),
+    val activeAndPendingCount: Int = 0,
+    val collectionMode: TagCollectionMode = TagCollectionMode.AggressivePerMail,
+    val aiBusyAction: TagAiBusyAction? = null,
+    val lastAiOutcome: TagAiOutcome? = null,
     val addingPool: TagPool? = null,
     val saving: Boolean = false,
     val addError: TagAddError? = null,
@@ -84,9 +117,50 @@ class TagSettingsViewModel(
                 publish()
             }
         }
+        viewModelScope.launch {
+            port.observeCollectionMode().collect { mode ->
+                if (state.collectionMode != mode) {
+                    state = state.copy(collectionMode = mode)
+                }
+            }
+        }
     }
 
     fun claimNoticeTick(tick: Long): Boolean = shownNotice.claim(tick)
+
+    fun selectCollectionMode(mode: TagCollectionMode) {
+        if (state.collectionMode == mode) return
+        port.setCollectionMode(mode, state.activeAndPendingCount)
+    }
+
+    fun runBootstrap() = runAiAction(TagAiBusyAction.Bootstrap, port.runBootstrap)
+
+    fun runBackfill() = runAiAction(TagAiBusyAction.Backfill, port.runBackfill)
+
+    fun runOrganize() = runAiAction(TagAiBusyAction.Organize, port.runOrganize)
+
+    private fun runAiAction(action: TagAiBusyAction, block: suspend () -> TagAiOutcome) {
+        if (state.aiBusyAction != null) return
+        state = state.copy(aiBusyAction = action)
+        viewModelScope.launch {
+            try {
+                val outcome = try {
+                    block()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(TAG, "ai_action_$action ${error.javaClass.simpleName}: ${error.message}")
+                    TagAiOutcome.Failed
+                }
+                state = state.copy(
+                    lastAiOutcome = outcome,
+                    notice = TagSettingsNotice.AiResult(++nextTick, outcome),
+                )
+            } finally {
+                state = state.copy(aiBusyAction = null)
+            }
+        }
+    }
 
     fun openAddDialog(pool: TagPool) {
         if (pool == TagPool.Stale) return
@@ -186,7 +260,11 @@ class TagSettingsViewModel(
         val active = ArrayList<TagWord>()
         val pending = ArrayList<TagWord>()
         val stale = ArrayList<TagWord>()
+        var totalActiveAndPending = 0
         for (word in catalog.words) {
+            if (word.pool == TagPool.Active || word.pool == TagPool.Pending) {
+                totalActiveAndPending++
+            }
             if (word.type != type) continue
             when (word.pool) {
                 TagPool.Active -> active.add(word)
@@ -198,6 +276,7 @@ class TagSettingsViewModel(
             activeWords = active,
             pendingWords = pending,
             staleWords = stale,
+            activeAndPendingCount = totalActiveAndPending,
         )
     }
 

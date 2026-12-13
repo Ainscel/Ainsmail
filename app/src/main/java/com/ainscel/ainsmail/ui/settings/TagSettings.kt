@@ -11,18 +11,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,18 +41,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ainscel.ainsmail.R
+import com.ainscel.ainsmail.model.AI_MODE_A_AUTO_CLOSE_THRESHOLD
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TAG_PENDING_PROMOTE_COUNT
+import com.ainscel.ainsmail.model.TagCollectionMode
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.ui.title
 
-/** 设置 -> 标签栏目：按类型管理活跃、待定、陈旧三个池。 */
+/** 设置 -> 标签栏目：待定标签收集模式、AI 近义词整理，以及按类型管理活跃、待定、陈旧三个池。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TagSettings(
     state: TagSettingsUiState,
     onSelectType: (MailType) -> Unit,
+    onSelectCollectionMode: (TagCollectionMode) -> Unit,
+    onRunBootstrap: () -> Unit,
+    onRunBackfill: () -> Unit,
+    onRunOrganize: () -> Unit,
     onOpenAddDialog: (TagPool) -> Unit,
     onDismissAddDialog: () -> Unit,
     onConfirmAddWord: (String) -> Unit,
@@ -79,6 +89,19 @@ fun TagSettings(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                TagAiToolsSection(
+                    mode = state.collectionMode,
+                    activeAndPendingCount = state.activeAndPendingCount,
+                    busyAction = state.aiBusyAction,
+                    lastOutcome = state.lastAiOutcome,
+                    onSelectMode = onSelectCollectionMode,
+                    onRunBootstrap = onRunBootstrap,
+                    onRunBackfill = onRunBackfill,
+                    onRunOrganize = onRunOrganize,
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -155,6 +178,128 @@ fun TagSettings(
                 onDeleteWord(toDelete)
             },
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TagAiToolsSection(
+    mode: TagCollectionMode,
+    activeAndPendingCount: Int,
+    busyAction: TagAiBusyAction?,
+    lastOutcome: TagAiOutcome?,
+    onSelectMode: (TagCollectionMode) -> Unit,
+    onRunBootstrap: () -> Unit,
+    onRunBackfill: () -> Unit,
+    onRunOrganize: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        tonalElevation = 1.dp,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_tags_ai_section),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FilterChip(
+                    selected = mode == TagCollectionMode.AggressivePerMail,
+                    onClick = { onSelectMode(TagCollectionMode.AggressivePerMail) },
+                    label = { Text(stringResource(R.string.settings_tags_mode_a)) },
+                )
+                FilterChip(
+                    selected = mode == TagCollectionMode.BatchBootstrap,
+                    onClick = { onSelectMode(TagCollectionMode.BatchBootstrap) },
+                    label = { Text(stringResource(R.string.settings_tags_mode_b)) },
+                )
+                FilterChip(
+                    selected = mode == TagCollectionMode.Off,
+                    onClick = { onSelectMode(TagCollectionMode.Off) },
+                    label = { Text(stringResource(R.string.settings_tags_mode_off)) },
+                )
+            }
+            val modeHint = when (mode) {
+                TagCollectionMode.AggressivePerMail -> stringResource(
+                    R.string.settings_tags_mode_a_hint,
+                    activeAndPendingCount,
+                    AI_MODE_A_AUTO_CLOSE_THRESHOLD,
+                )
+                TagCollectionMode.BatchBootstrap -> stringResource(R.string.settings_tags_mode_b_hint)
+                TagCollectionMode.Off -> stringResource(R.string.settings_tags_mode_off_hint)
+            }
+            Text(
+                text = modeHint,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (mode == TagCollectionMode.BatchBootstrap) {
+                    FilledTonalButton(
+                        onClick = onRunBootstrap,
+                        enabled = busyAction == null,
+                    ) {
+                        Text(
+                            stringResource(
+                                if (busyAction == TagAiBusyAction.Bootstrap) {
+                                    R.string.settings_tags_action_bootstrap_busy
+                                } else {
+                                    R.string.settings_tags_action_bootstrap
+                                },
+                            ),
+                        )
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onRunBackfill,
+                        enabled = busyAction == null,
+                    ) {
+                        Text(
+                            stringResource(
+                                if (busyAction == TagAiBusyAction.Backfill) {
+                                    R.string.settings_tags_action_backfill_busy
+                                } else {
+                                    R.string.settings_tags_action_backfill
+                                },
+                            ),
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onRunOrganize,
+                    enabled = busyAction == null,
+                ) {
+                    Text(
+                        stringResource(
+                            if (busyAction == TagAiBusyAction.Organize) {
+                                R.string.settings_tags_action_organize_busy
+                            } else {
+                                R.string.settings_tags_action_organize
+                            },
+                        ),
+                    )
+                }
+            }
+
+            if (lastOutcome != null) {
+                Text(
+                    text = aiOutcomeMessage(lastOutcome),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
     }
 }
 
@@ -317,4 +462,37 @@ private fun noticeMessage(notice: TagSettingsNotice): String = when (notice) {
     is TagSettingsNotice.Added -> stringResource(R.string.settings_tags_added, notice.name)
     is TagSettingsNotice.Deleted -> stringResource(R.string.settings_tags_deleted, notice.name)
     is TagSettingsNotice.Failed -> stringResource(R.string.settings_tags_failed)
+    is TagSettingsNotice.AiResult -> aiOutcomeMessage(notice.outcome)
+}
+
+@Composable
+private fun aiOutcomeMessage(outcome: TagAiOutcome): String = when (outcome) {
+    is TagAiOutcome.Bootstrapped -> if (outcome.addedNames.isEmpty()) {
+        stringResource(R.string.settings_tags_ai_bootstrap_empty)
+    } else {
+        stringResource(
+            R.string.settings_tags_ai_bootstrap_done,
+            outcome.addedNames.size,
+            outcome.addedNames.joinToString("、"),
+        )
+    }
+    is TagAiOutcome.Backfilled -> stringResource(
+        R.string.settings_tags_ai_backfill_done,
+        outcome.taggedCount,
+        outcome.scannedCount,
+    )
+    is TagAiOutcome.Organized -> if (outcome.merges.isEmpty()) {
+        stringResource(R.string.settings_tags_ai_organize_clean)
+    } else {
+        val summary = outcome.merges.joinToString("；") { merge ->
+            "${merge.removed.joinToString("/")} → ${merge.keep}"
+        }
+        stringResource(R.string.settings_tags_ai_organize_done, outcome.merges.size, summary)
+    }
+    TagAiOutcome.NothingToProcess -> stringResource(R.string.settings_tags_ai_nothing)
+    TagAiOutcome.MissingApiKey -> stringResource(R.string.settings_tags_ai_no_key)
+    TagAiOutcome.AuthInvalid -> stringResource(R.string.classify_halt_auth)
+    TagAiOutcome.InsufficientBalance -> stringResource(R.string.classify_halt_balance)
+    TagAiOutcome.BadModel -> stringResource(R.string.classify_halt_model)
+    TagAiOutcome.Failed -> stringResource(R.string.settings_tags_ai_failed)
 }

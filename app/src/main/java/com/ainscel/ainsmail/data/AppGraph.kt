@@ -1,13 +1,18 @@
 package com.ainscel.ainsmail.data
 
 import android.content.Context
+import com.ainscel.ainsmail.data.classify.DeepSeekClassifier
+import com.ainscel.ainsmail.data.classify.DeepSeekClient
 import com.ainscel.ainsmail.data.classify.MailClassificationPipeline
+import com.ainscel.ainsmail.data.classify.TagPoolAiService
 import com.ainscel.ainsmail.data.classify.createMailClassificationPipeline
+import com.ainscel.ainsmail.data.classify.createTagPoolAiService
 import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailFirstSync
 import com.ainscel.ainsmail.data.mail.MailLiveSync
 import com.ainscel.ainsmail.data.mail.MailLocalStore
+import com.ainscel.ainsmail.data.prefs.AiPreferences
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.RemoteImageStyle
 import com.ainscel.ainsmail.security.AccountBook
@@ -24,6 +29,7 @@ class AppGraph private constructor(appContext: Context) {
     val secrets: SecretStore = SecretStore.shared(appContext)
     val book: AccountBook = AccountBook.shared(appContext, secrets)
     val display: DisplayPreferences = DisplayPreferences.shared(appContext)
+    val aiPrefs: AiPreferences = AiPreferences.shared(appContext)
     val mailStore: MailLocalStore = MailLocalStore(appContext, Dispatchers.IO)
     private val gmailRefresher: GmailTokenRefresher = GmailTokenRefresher(appContext, book)
     private val imapConnector: ImapConnector = ImapConnector(book, gmailRefresher)
@@ -36,9 +42,25 @@ class AppGraph private constructor(appContext: Context) {
         io = Dispatchers.IO,
         autoLoadRemoteImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
     )
+    private val deepSeekClient: DeepSeekClient = DeepSeekClient(
+        secrets = secrets,
+        io = Dispatchers.IO,
+        onUsage = aiPrefs::recordTokenUsage,
+    )
+    private val mailClassifier: DeepSeekClassifier = DeepSeekClassifier(deepSeekClient)
+    val tagAiService: TagPoolAiService = createTagPoolAiService(
+        client = deepSeekClient,
+        classifier = mailClassifier,
+        store = mailStore,
+        aiPrefs = aiPrefs,
+        io = Dispatchers.IO,
+    )
     val classificationPipeline: MailClassificationPipeline = createMailClassificationPipeline(
         store = mailStore,
         secrets = secrets,
+        aiPrefs = aiPrefs,
+        classifier = mailClassifier,
+        tagAiService = tagAiService,
         io = Dispatchers.IO,
     )
 

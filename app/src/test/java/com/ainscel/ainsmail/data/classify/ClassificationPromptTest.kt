@@ -2,6 +2,7 @@ package com.ainscel.ainsmail.data.classify
 
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagMergeGroup
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagWord
 import java.time.ZoneOffset
@@ -106,5 +107,55 @@ class ClassificationPromptTest {
         assertNull(parseClassificationContent("""{"type":"重点","tags":"不是数组"}"""))
         assertNull(parseClassificationContent("""{"type":"重点","tags":[123]}"""))
         assertNull(parseClassificationContent("not json"))
+    }
+
+    @Test
+    fun aggressiveModePromptAndBootstrapAndOrganizeParsersWork() {
+        val aggressive = buildClassificationPrompt(
+            ClassificationInput(
+                fromName = "Steam",
+                fromAddress = "noreply@steampowered.com",
+                toCsv = "",
+                ccCsv = "",
+                subject = "冬季特卖",
+                timeMillis = 0L,
+                markdown = "愿望单游戏打折",
+                catalog = TagCatalog(emptyList()),
+                aggressiveTagging = true,
+            ),
+            zone = ZoneOffset.UTC,
+        )
+        assertTrue(aggressive.system.contains("积极收集模式"))
+        assertTrue(aggressive.system.contains("GitHub"))
+
+        val bootstrapPrompt = buildBatchBootstrapPrompt(
+            catalog = TagCatalog(listOf(TagWord("AI", MailType.Important, TagPool.Active))),
+            samples = listOf(BootstrapMailSample("Steam", "a@steam.com", "特卖", "打折了")),
+        )
+        assertTrue(bootstrapPrompt.user.contains("发件人:Steam <a@steam.com>"))
+        val parsedBootstrap = parseBatchBootstrapContent(
+            """{"重点":["项目","项目"],"验证":["登录"],"通知":["账单"],"推广":["Steam","steam"],"垃圾":[]}""",
+        )
+        assertNotNull(parsedBootstrap)
+        assertEquals(listOf("项目"), parsedBootstrap!![MailType.Important])
+        assertEquals(listOf("登录"), parsedBootstrap[MailType.Verify])
+        assertEquals(listOf("Steam"), parsedBootstrap[MailType.Promo])
+
+        val organizePrompt = buildTagPoolOrganizePrompt(
+            TagCatalog(
+                listOf(
+                    TagWord("Google", MailType.Notice, TagPool.Active),
+                    TagWord("谷歌", MailType.Notice, TagPool.Pending, pendingCount = 2),
+                ),
+            ),
+        )
+        assertTrue(organizePrompt.user.contains("Google(活跃)"))
+        assertTrue(organizePrompt.user.contains("谷歌(待定 2次)"))
+        val parsedMerges = parseTagPoolMergeContent(
+            """{"merges":[{"keep":"Google","remove":["谷歌","google服务"]}]}""",
+        )
+        assertEquals(listOf(TagMergeGroup("Google", listOf("谷歌", "google服务"))), parsedMerges)
+        assertEquals(emptyList<TagMergeGroup>(), parseTagPoolMergeContent("""{"merges":[]}"""))
+        assertNull(parseTagPoolMergeContent("""{"merges":"bad"}"""))
     }
 }

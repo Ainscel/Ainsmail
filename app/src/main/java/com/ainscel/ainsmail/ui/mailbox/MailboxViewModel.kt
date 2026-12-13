@@ -52,6 +52,7 @@ class BodyWash(
 data class MailClassifyState(
     val active: Boolean = false,
     val parkedMailIds: Set<String> = emptySet(),
+    val autoClassifyLimit: Int = 0,
 )
 
 /** 后台模型分类控制口，不把 DeepSeek 或分类管道实现泄漏进 ViewModel。 */
@@ -710,6 +711,7 @@ class MailboxViewModel(
         rowMinute = now / 60_000L
         val showClassifyingEnabled = showingSamples || classifyState.active
         val parkedClassifyingIds = if (showingSamples) emptySet() else classifyState.parkedMailIds
+        val autoClassifyLimit = if (showingSamples) 0 else classifyState.autoClassifyLimit
         val projected = project(
             session = session,
             now = now,
@@ -719,6 +721,7 @@ class MailboxViewModel(
             weekDate = weekDateStyle,
             showClassifyingEnabled = showClassifyingEnabled,
             parkedClassifyingIds = parkedClassifyingIds,
+            autoClassifyLimit = autoClassifyLimit,
         )
         if (projected.chrome != chrome) chrome = projected.chrome
         if (projected.list != list) list = projected.list

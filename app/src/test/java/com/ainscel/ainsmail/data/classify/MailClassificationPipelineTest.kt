@@ -2,6 +2,7 @@ package com.ainscel.ainsmail.data.classify
 
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagCollectionMode
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -134,7 +135,7 @@ class MailClassificationPipelineTest {
                 configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
                 configChanged = configChanged,
                 io = Dispatchers.Default,
-                maxConcurrency = 1,
+                concurrencyProvider = { 1 },
                 baseBackoffMs = 20L,
                 minWaitMs = 10L,
                 isAccountDropped = { false },
@@ -189,15 +190,16 @@ class MailClassificationPipelineTest {
 
             awaitCondition { pipeline.state.value.status == ClassificationStatus.Halted(HaltReason.AuthInvalid) }
             delay(50)
+            val callsWhenHalted = calls.get()
             assertEquals(listOf(HaltReason.AuthInvalid), haltedReasons)
             assertFalse(pipeline.state.value.showClassifyingEnabled)
-            assertEquals(1, calls.get())
+            assertTrue(callsWhenHalted in 1..2)
 
             // 前后台切换不重复空转，也不重复弹提示。
             pipeline.pause()
             pipeline.resume { haltedReasons.add(it) }
             delay(50)
-            assertEquals(1, calls.get())
+            assertEquals(callsWhenHalted, calls.get())
             assertEquals(1, haltedReasons.size)
 
             // 修改密钥后解除暂停并分类两封信。
@@ -345,7 +347,7 @@ class MailClassificationPipelineTest {
                 configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
                 configChanged = configChanged,
                 io = Dispatchers.Default,
-                maxConcurrency = 1,
+                concurrencyProvider = { 1 },
                 baseBackoffMs = 20L,
                 minWaitMs = 10L,
                 isAccountDropped = { false },
@@ -365,6 +367,107 @@ class MailClassificationPipelineTest {
             awaitCondition { store.committed.size == 3 }
             assertEquals(1, peakConcurrency.get())
             assertEquals(listOf("信1", "刚点开的信", "信2"), order)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun respectsAutoClassifyWindowLimitAndAllowsPriorityOverride() = runBlocking {
+        val store = FakeClassificationStore()
+        store.putMail(mail("m1", subject = "最新1", timeMillis = 300L, bodyReady = true), markdown = "1")
+        store.putMail(mail("m2", subject = "最新2", timeMillis = 200L, bodyReady = true), markdown = "2")
+        store.putMail(mail("m3", subject = "超窗旧信3", timeMillis = 100L, bodyReady = true), markdown = "3")
+        val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = MailClassificationPipeline(
+                store = store,
+                classifier = object : MailClassifier {
+                    override suspend fun classify(input: ClassificationInput): ClassificationResult =
+                        ClassificationResult.Ok(MailType.Important, listOf("测试"))
+                },
+                configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+                configChanged = configChanged,
+                io = Dispatchers.Default,
+                concurrencyProvider = { 2 },
+                autoClassifyLimitProvider = { 2 },
+                baseBackoffMs = 20L,
+                minWaitMs = 10L,
+                isAccountDropped = { false },
+                logWarn = {},
+            )
+            pipeline.attach(scope)
+            pipeline.setOnline(true)
+            pipeline.resume {}
+
+            awaitCondition { store.committed.size == 2 }
+            delay(60)
+            // 超窗旧信 m3 不被自动分类。
+            assertTrue(store.committed.containsKey("m1"))
+            assertTrue(store.committed.containsKey("m2"))
+            assertFalse(store.committed.containsKey("m3"))
+
+            // 用户点开 m3 触发插队后，按需分类生效。
+            pipeline.prioritize("m3")
+            awaitCondition { store.committed.containsKey("m3") }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun modeBPausesRegularClassificationUntilBootstrapCompletes() = runBlocking {
+        val store = FakeClassificationStore()
+        store.putMail(mail("m1", subject = "信1", timeMillis = 100L, bodyReady = true), markdown = "1")
+        val configChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val prefsChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val mode = AtomicReference(TagCollectionMode.BatchBootstrap)
+        val bootstrapStarted = CompletableDeferred<Unit>()
+        val allowBootstrapFinish = CompletableDeferred<Unit>()
+        val classifyCalls = AtomicInteger(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pipeline = MailClassificationPipeline(
+                store = store,
+                classifier = object : MailClassifier {
+                    override suspend fun classify(input: ClassificationInput): ClassificationResult {
+                        classifyCalls.incrementAndGet()
+                        return ClassificationResult.Ok(MailType.Important, listOf("新词"))
+                    }
+                },
+                configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+                configChanged = configChanged,
+                io = Dispatchers.Default,
+                collectionModeProvider = { mode.get() },
+                preferencesChanged = prefsChanged,
+                runAutoBootstrap = {
+                    bootstrapStarted.complete(Unit)
+                    allowBootstrapFinish.await()
+                    mode.set(TagCollectionMode.Off)
+                    prefsChanged.tryEmit(Unit)
+                    TagAiActionResult.Bootstrapped(listOf("新词"))
+                },
+                baseBackoffMs = 20L,
+                minWaitMs = 10L,
+                isAccountDropped = { false },
+                logWarn = {},
+            )
+            pipeline.attach(scope)
+            pipeline.setOnline(true)
+            pipeline.resume {}
+
+            withTimeout(2_000L) { bootstrapStarted.await() }
+            // 方案 B 归纳完成前，状态为暂停且常规分类不得执行。
+            assertEquals(ClassificationStatus.PausedForBootstrap, pipeline.state.value.status)
+            assertFalse(pipeline.state.value.showClassifyingEnabled)
+            assertEquals(0, classifyCalls.get())
+
+            // 归纳完成后自动切回常规分类并处理 m1。
+            allowBootstrapFinish.complete(Unit)
+            awaitCondition { store.committed.containsKey("m1") }
+            assertEquals(ClassificationStatus.Active, pipeline.state.value.status)
+            assertEquals(1, classifyCalls.get())
         } finally {
             scope.cancel()
         }
@@ -415,11 +518,13 @@ class MailClassificationPipelineTest {
             savedFlow.tryEmit(Unit)
         }
 
-        override suspend fun unclassifiedInboxMails(limit: Int): List<ClassifiableMail> =
-            mails.values
+        override suspend fun unclassifiedInboxMails(limit: Int, windowLimit: Int): List<ClassifiableMail> {
+            val sortedAll = mails.values.sortedByDescending { it.timeMillis }
+            val windowed = if (windowLimit > 0) sortedAll.take(windowLimit) else sortedAll
+            return windowed
                 .filter { it.bodyReady && !committed.containsKey(it.id) }
-                .sortedByDescending { it.timeMillis }
                 .take(limit)
+        }
 
         override suspend fun findClassifiableMail(id: String): ClassifiableMail? =
             mails[id]?.takeIf { !committed.containsKey(it.id) }

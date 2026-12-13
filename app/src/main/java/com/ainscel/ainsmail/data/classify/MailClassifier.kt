@@ -34,6 +34,8 @@ data class ClassificationInput(
     val timeMillis: Long,
     val markdown: String,
     val catalog: TagCatalog,
+    /** 为真时启用方案 A「积极收集待定标签」提示词，鼓励对非垃圾邮件主动提炼新短词。 */
+    val aggressiveTagging: Boolean = false,
 )
 
 enum class HaltReason {

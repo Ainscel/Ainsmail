@@ -497,6 +497,20 @@ class MailboxReducerTest {
             Notice.ClassificationHalted(99L, ClassificationHaltKind.InsufficientBalance),
             halted.notice,
         )
+
+        val windowed = project(
+            session = session(
+                mail("n1", type = null, timeMillis = 300L),
+                mail("n2", type = null, timeMillis = 200L),
+                mail("old3", type = null, timeMillis = 100L),
+            ),
+            now = 0L,
+            showClassifyingEnabled = true,
+            autoClassifyLimit = 2,
+        ).list.entries.mailRows().associateBy { it.id }
+        assertTrue(windowed.getValue("n1").showClassifying)
+        assertTrue(windowed.getValue("n2").showClassifying)
+        assertFalse(windowed.getValue("old3").showClassifying)
     }
 }
 

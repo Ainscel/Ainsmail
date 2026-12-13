@@ -11,6 +11,7 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.scene.SceneStrategy
 import androidx.navigation3.ui.NavDisplay
+import com.ainscel.ainsmail.data.prefs.AiPreferences
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.security.AccountBook
@@ -39,6 +40,7 @@ internal fun MailNavHost(
     book: AccountBook,
     secrets: SecretStore,
     display: DisplayPreferences,
+    aiPrefs: AiPreferences,
     tagPort: TagSettingsPort,
     onRelogin: (Account) -> Unit,
     backStack: NavBackStack<NavKey>,
@@ -143,6 +145,7 @@ internal fun MailNavHost(
                         book = book,
                         secrets = secrets,
                         display = display,
+                        aiPrefs = aiPrefs,
                         tagPort = tagPort,
                         accounts = mailbox.savedAccounts,
                         reauthAccountIds = mailbox.reauthAccountIds,

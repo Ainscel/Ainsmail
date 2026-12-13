@@ -2,6 +2,8 @@ package com.ainscel.ainsmail.data.classify
 
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TokenUsage
+import com.ainscel.ainsmail.model.TokenUsageStats
 import com.ainscel.ainsmail.security.SecretStore
 import java.io.IOException
 import java.time.ZoneOffset
@@ -127,5 +129,71 @@ class DeepSeekClassifierTest {
             classifierWith { throw IOException("network down $secretKey") }.classify(sampleInput),
         )
         assertTrue(logs.none { it.contains(secretKey) })
+    }
+
+    @Test
+    fun recordsDeepSeekCacheHitAndMissTokenUsageAndOpenAiFallback() = runBlocking {
+        var stats = TokenUsageStats()
+        val firstClassifier = DeepSeekClassifier(
+            configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+            io = Dispatchers.Unconfined,
+            httpPost = { _, _, _ ->
+                ClassifierHttpResponse(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "choices":[{"message":{"content":"{\"type\":\"通知\",\"tags\":[\"账单\"]}"}}],
+                          "usage":{
+                            "prompt_tokens":400,
+                            "completion_tokens":25,
+                            "prompt_cache_hit_tokens":300,
+                            "prompt_cache_miss_tokens":100
+                          }
+                        }
+                    """.trimIndent(),
+                )
+            },
+            onUsage = { stats = stats.plus(it) },
+            logWarn = {},
+        )
+        firstClassifier.classify(sampleInput)
+        assertEquals(1L, stats.requestCount)
+        assertEquals(400L, stats.promptTokens)
+        assertEquals(300L, stats.cacheHitTokens)
+        assertEquals(100L, stats.cacheMissTokens)
+        assertEquals(25L, stats.completionTokens)
+        assertEquals(425L, stats.totalTokens)
+        assertEquals(75, stats.cacheHitPercent)
+
+        val fallbackClassifier = DeepSeekClassifier(
+            configProvider = { DeepSeekConfig("sk-test", "deepseek-flash") },
+            io = Dispatchers.Unconfined,
+            httpPost = { _, _, _ ->
+                ClassifierHttpResponse(
+                    statusCode = 200,
+                    body = """
+                        {
+                          "choices":[{"message":{"content":"{\"type\":\"重点\",\"tags\":[]}"}}],
+                          "usage":{
+                            "prompt_tokens":200,
+                            "completion_tokens":15,
+                            "prompt_tokens_details":{"cached_tokens":120}
+                          }
+                        }
+                    """.trimIndent(),
+                )
+            },
+            onUsage = { stats = stats.plus(it) },
+            logWarn = {},
+        )
+        fallbackClassifier.classify(sampleInput)
+        assertEquals(2L, stats.requestCount)
+        assertEquals(600L, stats.promptTokens)
+        assertEquals(420L, stats.cacheHitTokens)
+        assertEquals(180L, stats.cacheMissTokens)
+        assertEquals(40L, stats.completionTokens)
+        assertEquals(70, stats.cacheHitPercent)
+        assertFalse(TokenUsage(promptTokens = 10).isEmpty)
+        assertTrue(TokenUsage().isEmpty)
     }
 }

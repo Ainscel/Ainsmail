@@ -299,6 +299,94 @@ interface MailDao {
 
     @Query(
         """
+        SELECT * FROM (
+            SELECT * FROM mail_headers
+            WHERE remoteFolder = :inboxFolder AND locallyDeleted = 0
+            ORDER BY timeMillis DESC
+            LIMIT :windowLimit
+        )
+        WHERE classificationState = :unclassifiedState
+          AND typeName IS NULL
+          AND bodyProcessedAt IS NOT NULL
+          AND bodyRelativePath != ''
+        ORDER BY timeMillis DESC
+        """,
+    )
+    suspend fun unclassifiedInboxHeadersInWindow(
+        inboxFolder: String,
+        unclassifiedState: Int,
+        windowLimit: Int,
+    ): List<MailHeaderEntity>
+
+    @Query(
+        """
+        SELECT * FROM mail_headers
+        WHERE remoteFolder = :inboxFolder AND locallyDeleted = 0
+        ORDER BY timeMillis DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun recentInboxHeaders(
+        inboxFolder: String,
+        limit: Int,
+    ): List<MailHeaderEntity>
+
+    @Query(
+        """
+        SELECT * FROM (
+            SELECT * FROM mail_headers
+            WHERE remoteFolder = :inboxFolder AND locallyDeleted = 0
+            ORDER BY timeMillis DESC
+            LIMIT :windowLimit
+        )
+        WHERE typeName IS NOT NULL
+          AND tagNamesCsv = ''
+          AND bodyProcessedAt IS NOT NULL
+          AND bodyRelativePath != ''
+        ORDER BY timeMillis DESC
+        """,
+    )
+    suspend fun untaggedClassifiedInboxHeaders(
+        inboxFolder: String,
+        windowLimit: Int,
+    ): List<MailHeaderEntity>
+
+    @Query(
+        """
+        UPDATE mail_headers
+        SET tagNamesCsv = :tagNamesCsv
+        WHERE id = :id AND tagNamesCsv = '' AND locallyDeleted = 0
+        """,
+    )
+    suspend fun updateEmptyMailTags(id: String, tagNamesCsv: String): Int
+
+    @Transaction
+    suspend fun commitBackfillTags(
+        id: String,
+        tagNamesCsv: String,
+        tagWords: List<TagWordEntity>,
+    ): Boolean {
+        val updated = updateEmptyMailTags(id, tagNamesCsv)
+        if (updated <= 0) return false
+        if (tagWords.isNotEmpty()) upsertTagWords(tagWords)
+        return true
+    }
+
+    @Transaction
+    suspend fun commitTagPoolMerge(
+        upserts: List<TagWordEntity>,
+        deletes: List<String>,
+        mailTagUpdates: List<Pair<String, String>>,
+    ) {
+        if (deletes.isNotEmpty()) deleteTagWords(deletes)
+        if (upserts.isNotEmpty()) upsertTagWords(upserts)
+        for ((id, csv) in mailTagUpdates) {
+            updateMailTags(id, csv)
+        }
+    }
+
+    @Query(
+        """
         UPDATE mail_headers
         SET typeName = :typeName, tagNamesCsv = :tagNamesCsv, classificationState = :classificationState
         WHERE id = :id

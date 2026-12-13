@@ -51,6 +51,197 @@ sealed interface BatchTagPlan {
     ) : BatchTagPlan
 }
 
+data class TagMergeGroup(
+    val keep: String,
+    val remove: List<String>,
+)
+
+data class AppliedTagMerge(
+    val keep: String,
+    val removed: List<String>,
+)
+
+data class TagPoolMergePlan(
+    val appliedMerges: List<AppliedTagMerge>,
+    val upsertedWords: List<TagWord>,
+    val deletedKeys: List<String>,
+    val updatedMailTags: Map<String, List<String>>,
+)
+
+/**
+ * 方案 B 批量归纳新词规划：过滤掉所有池中已存在（忽略大小写）和批内重复的词，生成新待定词（次数为 1）。
+ */
+fun planDiscoveredPendingTags(
+    catalog: TagCatalog,
+    discoveredByType: Map<MailType, List<String>>,
+    nowMillis: Long,
+): List<TagWord> {
+    val seenKeys = HashSet<String>(catalog.words.size * 2 + 16)
+    for (word in catalog.words) {
+        val key = normalizeTagKey(word.name)
+        if (key.isNotEmpty()) seenKeys.add(key)
+    }
+    val created = ArrayList<TagWord>()
+    for (type in MailType.entries) {
+        val candidates = discoveredByType[type].orEmpty()
+        for (raw in candidates) {
+            val cleaned = sanitizeTagName(raw)
+            val key = normalizeTagKey(cleaned)
+            if (key.isEmpty() || !seenKeys.add(key)) continue
+            created.add(
+                TagWord(
+                    name = cleaned,
+                    type = type,
+                    pool = TagPool.Pending,
+                    lastUsedAt = nowMillis,
+                    pendingCount = 1,
+                    avgIntervalMs = null,
+                ),
+            )
+        }
+    }
+    return created
+}
+
+/**
+ * AI 智能整理标签池的纯函数合并规划：
+ * - 严格校验 keep / remove 必须均存在于当前词表，自动剔除自合并与冲突环路。
+ * - 池状态按「活跃 > 陈旧 > 待定」收敛：陈旧 + 待定合并视作近期复用并复活为活跃；待定 + 待定次数累加，满 4 次自动晋升活跃。
+ * - 级联替换所有邮件上被移除的近义词为保留词原写法，自动去重并遵守单封 3 标签上限。
+ */
+fun planTagPoolMerge(
+    catalog: TagCatalog,
+    groups: List<TagMergeGroup>,
+    mailTagsById: Map<String, List<String>>,
+    nowMillis: Long,
+): TagPoolMergePlan {
+    if (groups.isEmpty() || catalog.words.isEmpty()) {
+        return TagPoolMergePlan(emptyList(), emptyList(), emptyList(), emptyMap())
+    }
+    val keptKeys = HashSet<String>()
+    val removedKeys = HashSet<String>()
+    val replacementByKey = HashMap<String, String>()
+    val appliedMerges = ArrayList<AppliedTagMerge>()
+    val upsertedByKey = LinkedHashMap<String, TagWord>()
+
+    for (group in groups) {
+        val keepWord = catalog.find(group.keep) ?: continue
+        val keepKey = normalizeTagKey(keepWord.name)
+        if (keepKey.isEmpty() || keepKey in removedKeys) continue
+
+        val validRemoved = ArrayList<TagWord>()
+        val groupSeenRemove = HashSet<String>()
+        for (rawRemove in group.remove) {
+            val removedWord = catalog.find(rawRemove) ?: continue
+            val removeKey = normalizeTagKey(removedWord.name)
+            if (removeKey.isEmpty() ||
+                removeKey == keepKey ||
+                removeKey in removedKeys ||
+                removeKey in keptKeys ||
+                !groupSeenRemove.add(removeKey)
+            ) {
+                continue
+            }
+            validRemoved.add(removedWord)
+        }
+        if (validRemoved.isEmpty()) continue
+
+        keptKeys.add(keepKey)
+        var merged = upsertedByKey[keepKey] ?: keepWord
+        val removedNames = ArrayList<String>(validRemoved.size)
+        for (other in validRemoved) {
+            val otherKey = normalizeTagKey(other.name)
+            removedKeys.add(otherKey)
+            replacementByKey[otherKey] = keepWord.name
+            removedNames.add(other.name)
+            merged = combineTagWords(merged, other, nowMillis)
+        }
+        upsertedByKey[keepKey] = merged
+        appliedMerges.add(AppliedTagMerge(keep = keepWord.name, removed = removedNames))
+    }
+
+    if (appliedMerges.isEmpty()) {
+        return TagPoolMergePlan(emptyList(), emptyList(), emptyList(), emptyMap())
+    }
+
+    val updatedMailTags = LinkedHashMap<String, List<String>>()
+    for ((mailId, currentTags) in mailTagsById) {
+        if (currentTags.isEmpty()) continue
+        var changed = false
+        val rewritten = ArrayList<String>(MAIL_TAG_LIMIT)
+        val seenKeys = HashSet<String>(MAIL_TAG_LIMIT * 2)
+        for (tag in currentTags) {
+            val key = normalizeTagKey(tag)
+            val replaced = replacementByKey[key]
+            val targetName = replaced ?: sanitizeTagName(tag)
+            if (replaced != null) changed = true
+            val targetKey = normalizeTagKey(targetName)
+            if (targetKey.isEmpty() || !seenKeys.add(targetKey)) {
+                changed = true
+                continue
+            }
+            if (rewritten.size < MAIL_TAG_LIMIT) {
+                rewritten.add(targetName)
+            } else {
+                changed = true
+            }
+        }
+        if (changed && rewritten != currentTags) {
+            updatedMailTags[mailId] = rewritten
+        }
+    }
+
+    return TagPoolMergePlan(
+        appliedMerges = appliedMerges,
+        upsertedWords = upsertedByKey.values.toList(),
+        deletedKeys = removedKeys.toList(),
+        updatedMailTags = updatedMailTags,
+    )
+}
+
+private fun combineTagWords(keep: TagWord, other: TagWord, nowMillis: Long): TagWord {
+    val latestUsed = maxOf(keep.lastUsedAt, other.lastUsedAt).let { if (it > 0L) it else nowMillis }
+    return when {
+        keep.pool == TagPool.Active || other.pool == TagPool.Active -> keep.copy(
+            pool = TagPool.Active,
+            lastUsedAt = latestUsed,
+            pendingCount = 0,
+            avgIntervalMs = null,
+        )
+        (keep.pool == TagPool.Stale && other.pool == TagPool.Pending) ||
+            (keep.pool == TagPool.Pending && other.pool == TagPool.Stale) -> keep.copy(
+            pool = TagPool.Active,
+            lastUsedAt = maxOf(latestUsed, nowMillis),
+            pendingCount = 0,
+            avgIntervalMs = null,
+        )
+        keep.pool == TagPool.Stale && other.pool == TagPool.Stale -> keep.copy(
+            pool = TagPool.Stale,
+            lastUsedAt = latestUsed,
+            pendingCount = 0,
+            avgIntervalMs = null,
+        )
+        else -> {
+            val totalCount = keep.pendingCount.coerceAtLeast(1) + other.pendingCount.coerceAtLeast(1)
+            if (totalCount >= TAG_PENDING_PROMOTE_COUNT) {
+                keep.copy(
+                    pool = TagPool.Active,
+                    lastUsedAt = maxOf(latestUsed, nowMillis),
+                    pendingCount = 0,
+                    avgIntervalMs = null,
+                )
+            } else {
+                keep.copy(
+                    pool = TagPool.Pending,
+                    lastUsedAt = latestUsed,
+                    pendingCount = totalCount,
+                    avgIntervalMs = keep.avgIntervalMs ?: other.avgIntervalMs,
+                )
+            }
+        }
+    }
+}
+
 data class ModelClassificationPlan(
     val finalTags: List<String>,
     val catalog: TagCatalog,

@@ -37,6 +37,7 @@ import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.data.AppGraph
 import com.ainscel.ainsmail.data.SampleAccounts
 import com.ainscel.ainsmail.data.classify.HaltReason
+import com.ainscel.ainsmail.data.classify.TagAiActionResult
 import com.ainscel.ainsmail.data.mail.FirstSyncOutcome
 import com.ainscel.ainsmail.data.mail.MailFirstSync
 import com.ainscel.ainsmail.data.mail.MailLocalStore
@@ -61,13 +62,14 @@ import com.ainscel.ainsmail.ui.mailbox.MailboxStorePort
 import com.ainscel.ainsmail.ui.mailbox.MailboxSyncHint
 import com.ainscel.ainsmail.ui.mailbox.MailboxSyncPort
 import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
+import com.ainscel.ainsmail.ui.settings.TagAiOutcome
 import com.ainscel.ainsmail.ui.settings.TagSettingsPort
 import com.ainscel.ainsmail.ui.shell.AccountOverlay
 import com.ainscel.ainsmail.ui.shell.OverlayController
 import com.ainscel.ainsmail.ui.shell.isWideWindow
 import com.ainscel.ainsmail.ui.shell.rememberSplitFraction
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 
 @Composable
 fun MailApp(
@@ -80,11 +82,13 @@ fun MailApp(
     val secrets = graph.secrets
     val book = graph.book
     val display = graph.display
+    val aiPrefs = graph.aiPrefs
     val mailStore = graph.mailStore
     val firstSync = graph.firstSync
     val liveSync = graph.liveSync
     val pipeline = graph.bodyPipeline
     val classifyPipeline = graph.classificationPipeline
+    val tagAiService = graph.tagAiService
     val bodyWash = remember(pipeline) {
         BodyWash(
             attach = pipeline::attach,
@@ -93,12 +97,13 @@ fun MailApp(
             stop = pipeline::stop,
         )
     }
-    val classifyPort = remember(classifyPipeline) {
+    val classifyPort = remember(classifyPipeline, aiPrefs) {
         MailClassifyPort(
-            state = classifyPipeline.state.map { snapshot ->
+            state = combine(classifyPipeline.state, aiPrefs.autoClassifyLimit) { snapshot, limit ->
                 MailClassifyState(
                     active = snapshot.showClassifyingEnabled,
                     parkedMailIds = snapshot.parkedMailIds,
+                    autoClassifyLimit = limit,
                 )
             },
             attach = classifyPipeline::attach,
@@ -112,12 +117,19 @@ fun MailApp(
             stop = classifyPipeline::stop,
         )
     }
-    val tagPort = remember(mailStore) {
+    val tagPort = remember(mailStore, aiPrefs, tagAiService) {
         TagSettingsPort(
             observeCatalog = mailStore::observeTagCatalog,
             ensureSeeded = { mailStore.ensureTagCatalogSeededAndSweep() },
             addWord = { raw, type, pool -> mailStore.addManualTagWord(raw, type, pool) },
             deleteWord = mailStore::deleteManualTagWord,
+            observeCollectionMode = { aiPrefs.tagCollectionMode },
+            setCollectionMode = { mode, activeAndPending ->
+                aiPrefs.setTagCollectionMode(mode, activeAndPending)
+            },
+            runBootstrap = { tagAiService.bootstrapPendingTags().toUiOutcome() },
+            runBackfill = { tagAiService.backfillUntaggedMails().toUiOutcome() },
+            runOrganize = { tagAiService.organizeTagPool().toUiOutcome() },
         )
     }
     val mailboxFactory = remember(graph, bodyWash, classifyPort) {
@@ -251,6 +263,7 @@ fun MailApp(
                     book = book,
                     secrets = secrets,
                     display = display,
+                    aiPrefs = aiPrefs,
                     tagPort = tagPort,
                     onRelogin = { account ->
                         when (account.provider) {
@@ -375,4 +388,18 @@ private fun HaltReason.toKind(): ClassificationHaltKind? = when (this) {
     HaltReason.AuthInvalid -> ClassificationHaltKind.AuthInvalid
     HaltReason.InsufficientBalance -> ClassificationHaltKind.InsufficientBalance
     HaltReason.BadModel -> ClassificationHaltKind.BadModel
+}
+
+private fun TagAiActionResult.toUiOutcome(): TagAiOutcome = when (this) {
+    is TagAiActionResult.Bootstrapped -> TagAiOutcome.Bootstrapped(addedNames)
+    is TagAiActionResult.Backfilled -> TagAiOutcome.Backfilled(taggedCount, scannedCount)
+    is TagAiActionResult.Organized -> TagAiOutcome.Organized(merges)
+    TagAiActionResult.NothingToProcess -> TagAiOutcome.NothingToProcess
+    is TagAiActionResult.Failed -> when (haltReason) {
+        HaltReason.MissingApiKey -> TagAiOutcome.MissingApiKey
+        HaltReason.AuthInvalid -> TagAiOutcome.AuthInvalid
+        HaltReason.InsufficientBalance -> TagAiOutcome.InsufficientBalance
+        HaltReason.BadModel -> TagAiOutcome.BadModel
+        null -> TagAiOutcome.Failed
+    }
 }

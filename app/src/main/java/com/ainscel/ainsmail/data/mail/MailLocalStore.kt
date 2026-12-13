@@ -2,20 +2,25 @@ package com.ainscel.ainsmail.data.mail
 
 import android.content.Context
 import android.util.Log
+import com.ainscel.ainsmail.data.classify.BootstrapMailSample
 import com.ainscel.ainsmail.data.classify.ClassifiableMail
+import com.ainscel.ainsmail.model.AppliedTagMerge
 import com.ainscel.ainsmail.model.BatchTagPlan
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.ManualTagAddOutcome
 import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagMergeGroup
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagTargetInput
 import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.model.addManualTag
 import com.ainscel.ainsmail.model.normalizeTagKey
 import com.ainscel.ainsmail.model.planBatchTagAddition
+import com.ainscel.ainsmail.model.planDiscoveredPendingTags
 import com.ainscel.ainsmail.model.planModelClassification
+import com.ainscel.ainsmail.model.planTagPoolMerge
 import com.ainscel.ainsmail.model.sanitizeTagName
 import com.ainscel.ainsmail.model.starterTagWords
 import com.ainscel.ainsmail.model.sweepTagCatalog
@@ -302,13 +307,123 @@ class MailLocalStore(
 
     suspend fun findHeader(id: String): MailHeaderEntity? = withContext(io) { dao.findHeader(id) }
 
-    /** 查询已洗好 Markdown 且待自动分类的收件箱（含已归档原收件箱）邮件。 */
-    suspend fun unclassifiedInboxMails(limit: Int = 40): List<ClassifiableMail> = withContext(io) {
-        dao.unclassifiedInboxHeaders(
+    /** 查询已洗好 Markdown 且待自动分类的收件箱（含已归档原收件箱）邮件；[windowLimit] > 0 时仅限最新前 N 封。 */
+    suspend fun unclassifiedInboxMails(
+        limit: Int = 40,
+        windowLimit: Int = 0,
+    ): List<ClassifiableMail> = withContext(io) {
+        val rows = if (windowLimit > 0) {
+            dao.unclassifiedInboxHeadersInWindow(
+                inboxFolder = RemoteFolder.Inbox.name,
+                unclassifiedState = CLASSIFICATION_NONE,
+                windowLimit = windowLimit,
+            )
+        } else {
+            dao.unclassifiedInboxHeaders(
+                inboxFolder = RemoteFolder.Inbox.name,
+                unclassifiedState = CLASSIFICATION_NONE,
+                limit = limit,
+            )
+        }
+        rows.map { it.toClassifiableMail() }
+    }
+
+    /** 方案 B 批量归纳所需的最近 N 封收件箱摘要。 */
+    suspend fun recentInboxSamples(limit: Int): List<BootstrapMailSample> = withContext(io) {
+        dao.recentInboxHeaders(RemoteFolder.Inbox.name, limit.coerceAtLeast(1)).map { row ->
+            BootstrapMailSample(
+                fromName = row.fromName,
+                fromAddress = row.fromAddress,
+                subject = row.subject,
+                preview = row.preview,
+            )
+        }
+    }
+
+    /** 方案 A 补打标：查询最近 N 封收件箱中已分类但尚无任何标签且正文已洗好的邮件。 */
+    suspend fun untaggedClassifiedInboxMails(windowLimit: Int): List<Pair<ClassifiableMail, MailType>> = withContext(io) {
+        dao.untaggedClassifiedInboxHeaders(
             inboxFolder = RemoteFolder.Inbox.name,
-            unclassifiedState = CLASSIFICATION_NONE,
-            limit = limit,
-        ).map { it.toClassifiableMail() }
+            windowLimit = windowLimit.coerceAtLeast(1),
+        ).mapNotNull { row ->
+            val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() } ?: return@mapNotNull null
+            row.toClassifiableMail() to type
+        }
+    }
+
+    /** 方案 A 补打标落库：保持原分类不变，仅在当前仍无标签时原子写入标签与词池。 */
+    suspend fun commitBackfillTags(
+        id: String,
+        rawTags: List<String>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (rawTags.isEmpty()) return false
+        return writes.withLock {
+            withContext(io) {
+                val row = dao.findHeader(id) ?: return@withContext false
+                if (row.locallyDeleted || row.remoteFolder != RemoteFolder.Inbox.name || row.tagNamesCsv.isNotBlank()) {
+                    return@withContext false
+                }
+                val type = row.typeName?.let { runCatching { MailType.valueOf(it) }.getOrNull() }
+                    ?: return@withContext false
+                dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+                val catalog = loadCatalogUnlocked()
+                val plan = planModelClassification(
+                    catalog = catalog,
+                    existingTags = emptyList(),
+                    type = type,
+                    rawTags = rawTags,
+                    mailTimeMillis = row.timeMillis,
+                    nowMillis = nowMillis,
+                )
+                if (plan.finalTags.isEmpty()) return@withContext false
+                dao.commitBackfillTags(
+                    id = id,
+                    tagNamesCsv = encodeTagNames(plan.finalTags),
+                    tagWords = plan.changedWords.map { it.toEntity() },
+                )
+            }
+        }
+    }
+
+    /** 方案 B 批量归纳新发现的词写入对应类型待定池（跳过所有池已存在的词）。 */
+    suspend fun addDiscoveredPendingTags(
+        discoveredByType: Map<MailType, List<String>>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<TagWord> = writes.withLock {
+        withContext(io) {
+            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            val catalog = loadCatalogUnlocked()
+            val created = planDiscoveredPendingTags(catalog, discoveredByType, nowMillis)
+            if (created.isNotEmpty()) {
+                dao.insertTagWordsIgnore(created.map { it.toEntity() })
+            }
+            created
+        }
+    }
+
+    /** AI 智能整理标签池：按规划原子合并近义词并级联更新所有相关邮件的标签列。 */
+    suspend fun mergeTagPoolSynonyms(
+        groups: List<TagMergeGroup>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<AppliedTagMerge> = writes.withLock {
+        withContext(io) {
+            val catalog = loadCatalogUnlocked()
+            val taggedRows = dao.taggedHeaders()
+            val mailTagsById = HashMap<String, List<String>>(taggedRows.size * 2)
+            for (row in taggedRows) {
+                mailTagsById[row.id] = decodeTagNames(row.tagNamesCsv)
+            }
+            val plan = planTagPoolMerge(catalog, groups, mailTagsById, nowMillis)
+            if (plan.appliedMerges.isEmpty()) return@withContext emptyList()
+            val mailUpdates = plan.updatedMailTags.map { (id, tags) -> id to encodeTagNames(tags) }
+            dao.commitTagPoolMerge(
+                upserts = plan.upsertedWords.map { it.toEntity() },
+                deletes = plan.deletedKeys,
+                mailTagUpdates = mailUpdates,
+            )
+            plan.appliedMerges
+        }
     }
 
     /** 按 id 查单封是否仍属于待分类收件箱邮件（供优先插队判断）；不符合范围或已定类时返回 null。 */

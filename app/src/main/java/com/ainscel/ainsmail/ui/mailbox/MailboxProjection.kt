@@ -5,6 +5,7 @@ import com.ainscel.ainsmail.model.AccountBadgeStyle
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
+import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.WeekDateStyle
 import com.ainscel.ainsmail.model.inScope
@@ -61,6 +62,7 @@ fun project(
     zone: ZoneId = ZoneId.systemDefault(),
     showClassifyingEnabled: Boolean = true,
     parkedClassifyingIds: Set<String> = emptySet(),
+    autoClassifyLimit: Int = 0,
 ): MailboxProjection {
     val sectionMailIds: Set<String>
     val entries: List<MailListEntry>
@@ -78,6 +80,7 @@ fun project(
             zone = zone,
             showClassifyingEnabled = showClassifyingEnabled,
             parkedClassifyingIds = parkedClassifyingIds,
+            autoClassifyLimit = autoClassifyLimit,
         )
         sectionMailIds = built.sectionMailIds
         entries = built.entries
@@ -118,6 +121,7 @@ private fun scanRows(
     zone: ZoneId,
     showClassifyingEnabled: Boolean,
     parkedClassifyingIds: Set<String>,
+    autoClassifyLimit: Int,
 ): ScannedRows {
     val showAccount = session.scope is MailboxScope.All
     val sectionMailIds = HashSet<String>()
@@ -129,6 +133,11 @@ private fun scanRows(
         if (session.matchesFilters(mail, tagKeys)) visible.add(mail)
     }
     if (visible.size > 1) visible.sortByDescending { it.timeMillis }
+    val classifyingWindowIds = computeClassifyingWindowIds(
+        session = session,
+        showClassifyingEnabled = showClassifyingEnabled,
+        autoClassifyLimit = autoClassifyLimit,
+    )
     val accountsById = HashMap<String, Account>(session.accounts.size)
     for (account in session.accounts) accountsById.putIfAbsent(account.id, account)
     val entries = ArrayList<MailListEntry>(visible.size * 2)
@@ -159,6 +168,7 @@ private fun scanRows(
                     accountsById = accountsById,
                     showClassifyingEnabled = showClassifyingEnabled,
                     parkedClassifyingIds = parkedClassifyingIds,
+                    classifyingWindowIds = classifyingWindowIds,
                 ),
             ),
         )
@@ -166,6 +176,33 @@ private fun scanRows(
         previousFromName = mail.fromName
     }
     return ScannedRows(sectionMailIds, entries)
+}
+
+/**
+ * 与数据库 `unclassifiedInboxHeadersInWindow` 同口径：
+ * 若设置了最新 N 封自动解析上限且当前收件箱（含已归档）未删邮件超过 N 封，仅前 N 封允许显示「分类中」。
+ * 返回 null 表示不限制窗口（全部允许）。
+ */
+private fun computeClassifyingWindowIds(
+    session: MailboxSession,
+    showClassifyingEnabled: Boolean,
+    autoClassifyLimit: Int,
+): Set<String>? {
+    if (!showClassifyingEnabled || session.section != Section.Inbox || session.typeFilter != null) return null
+    if (autoClassifyLimit <= 0) return null
+    val inboxAll = ArrayList<Mail>()
+    for (mail in session.mails) {
+        if (mail.remoteFolder == RemoteFolder.Inbox && !mail.locallyDeleted) {
+            inboxAll.add(mail)
+        }
+    }
+    if (inboxAll.size <= autoClassifyLimit) return null
+    inboxAll.sortByDescending { it.timeMillis }
+    val allowed = HashSet<String>(autoClassifyLimit * 2)
+    for (i in 0 until autoClassifyLimit) {
+        allowed.add(inboxAll[i].id)
+    }
+    return allowed
 }
 
 /** 按导航给出的 id 取正文信头展示。打开哪封信不写进会话，这里也不读列表行。 */
@@ -222,6 +259,7 @@ private fun toRow(
     accountsById: Map<String, Account>,
     showClassifyingEnabled: Boolean,
     parkedClassifyingIds: Set<String>,
+    classifyingWindowIds: Set<String>?,
 ): MailRowUi {
     val account = accountsById[mail.accountId]
     return MailRowUi(
@@ -244,7 +282,8 @@ private fun toRow(
             session.section == Section.Inbox &&
             session.typeFilter == null &&
             mail.type == null &&
-            mail.id !in parkedClassifyingIds,
+            mail.id !in parkedClassifyingIds &&
+            (classifyingWindowIds == null || mail.id in classifyingWindowIds),
     )
 }
 

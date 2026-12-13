@@ -774,3 +774,14 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **事件驱动分类管道 `MailClassificationPipeline`**：监听 `bodySaved` 零延迟唤醒与 `secretsChanged` 即时重载配置，空闲时零轮询挂起；默认单并发（最高 2 并发），`MailReaderViewModel.openMail` 打开未分类信自动插队优先分类（正文未洗好时保留优先位待 `bodySaved` 触发）；网络/超时/429/5xx 走全局指数退避并在恢复联网/回前台重置，401/402/模型不可用暂停队列并仅上报一次提示，引入 `configGeneration` 防止旧密钥在途错误误停新配置，连续无效输出仅暂搁单封避免拖垮队列。
 - **列表「分类中」精细化**：`MailboxViewModel` 通过窄端口 `MailClassifyPort` 订阅分类状态并纳入 `SnapshotHold` 门控；仅当已配置有效密钥、未处于鉴权/余额/模型暂停态且收件箱未分类信未被暂搁时显示安静的「分类中」；`MailboxNoticeEffect` 补齐三类暂停提示文案。
 - 新增 `ClassificationPromptTest`、`DeepSeekClassifierTest`、`MailClassificationPipelineTest`，扩充 `TagPoolRulesTest` 与 `MailboxReducerTest`；`:app:testDebugUnitTest`（159 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。下一步是 Task 5 之前的专项结构性链路检查。
+
+
+## 2026-12-13 20:32
+
+完成 Task 4.3：分类调优、待定标签收集 A/B、AI 近义词整理与 Token 消耗统计。
+
+- **共享 DeepSeek 客户端与 Token 统计**：新建 `DeepSeekClient.kt`、`model/AiSettings.kt` 与 `data/prefs/AiPreferences.kt`。统一封装 DeepSeek JSON 请求（显式关闭思考、`response_format: json_object`、低温度）与 `usage` 解析（兼容 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 及 `prompt_tokens_details.cached_tokens`），持久化累计请求数、总输入、命中缓存输入、未命中输入与总输出，支持设置页查看缓存命中率及一键清零。
+- **提示词升级**：更新 `ClassificationPrompt.kt`，固定系统规则置顶以利前缀缓存命中，补充 2～4 字短词粒度示范，提供常规模式与方案 A「积极收集」模式两档打标规则；新增方案 B 批量归纳与 AI 近义词整理提示词及严格解析器。
+- **动态并发、前 N 封窗口与方案 A/B 协同**：`MailClassificationPipeline` 支持 1～10 动态并发（默认 4）与收件箱最新 N 封窗口限流（可选 20/30/50/100/全部，默认 30；超窗邮件不自动请求也不显示「分类中」，点开仍可按需插队）；默认采用方案 A（活跃+待定满 15 词自动切回关闭），切换方案 B 时立即进入 `PausedForBootstrap` 暂停常规分类，待自动或手动批量归纳建池完成后自动恢复常规分类。
+- **标签池 AI 工具与原子近义词合并**：`TagPoolRules` 新增纯函数 `planDiscoveredPendingTags` 与 `planTagPoolMerge`（活跃 > 陈旧 > 待定，陈旧+待定合并复活为活跃，待定+待定计数累加满 4 自动晋升活跃，级联重写并去重邮件标签）；`MailDao` / `MailLocalStore` 补齐窗口查询、补标落库、新词入池与合并事务；新建 `TagPoolAiService` 并在设置「密钥」页与「标签」页接入完整交互。
+- 新增 `TagPoolAiServiceTest`，扩充 `ClassificationPromptTest`、`DeepSeekClassifierTest`、`TagPoolRulesTest`、`MailClassificationPipelineTest`、`MailboxReducerTest`；`:app:testDebugUnitTest`（166 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。

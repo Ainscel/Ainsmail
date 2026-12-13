@@ -315,4 +315,71 @@ class TagPoolRulesTest {
         // 未改动的「同事」不进入 changedWords。
         assertEquals(setOf("AI", "新品", "特惠"), plan.changedWords.map { it.name }.toSet())
     }
+
+    @Test
+    fun discoveredPendingTagsFilterExistingAcrossPoolsAndDeduplicate() {
+        val catalog = TagCatalog(
+            listOf(
+                TagWord("AI", MailType.Important, TagPool.Active, lastUsedAt = day(0)),
+                TagWord("账单", MailType.Notice, TagPool.Stale, lastUsedAt = day(0)),
+            ),
+        )
+        val created = planDiscoveredPendingTags(
+            catalog = catalog,
+            discoveredByType = mapOf(
+                MailType.Important to listOf("ai", "项目", "项目"),
+                MailType.Notice to listOf("账单", "快递"),
+                MailType.Promo to listOf("项目", "Steam"),
+            ),
+            nowMillis = day(10),
+        )
+        assertEquals(listOf("项目", "快递", "Steam"), created.map { it.name })
+        assertTrue(created.all { it.pool == TagPool.Pending && it.pendingCount == 1 && it.lastUsedAt == day(10) })
+    }
+
+    @Test
+    fun tagPoolMergeCombinesPoolsPromotesPendingAndRewritesMailTagsSafely() {
+        val catalog = TagCatalog(
+            listOf(
+                TagWord("Google", MailType.Notice, TagPool.Pending, lastUsedAt = day(5), pendingCount = 2),
+                TagWord("谷歌", MailType.Notice, TagPool.Pending, lastUsedAt = day(8), pendingCount = 2),
+                TagWord("账单", MailType.Notice, TagPool.Stale, lastUsedAt = day(1)),
+                TagWord("消费账单", MailType.Notice, TagPool.Pending, lastUsedAt = day(10), pendingCount = 1),
+                TagWord("AI", MailType.Important, TagPool.Active, lastUsedAt = day(2)),
+                TagWord("人工智能", MailType.Important, TagPool.Pending, lastUsedAt = day(9), pendingCount = 1),
+            ),
+        )
+        val plan = planTagPoolMerge(
+            catalog = catalog,
+            groups = listOf(
+                TagMergeGroup("Google", listOf("谷歌", "不存在的词", "Google")),
+                TagMergeGroup("账单", listOf("消费账单")),
+                TagMergeGroup("AI", listOf("人工智能")),
+                // 试图把已被移除的词当 keep 应被安全忽略。
+                TagMergeGroup("谷歌", listOf("AI")),
+            ),
+            mailTagsById = mapOf(
+                "m1" to listOf("Google", "谷歌", "消费账单"),
+                "m2" to listOf("人工智能"),
+                "m3" to listOf("AI"),
+            ),
+            nowMillis = day(12),
+        )
+
+        assertEquals(3, plan.appliedMerges.size)
+        val byName = plan.upsertedWords.associateBy { it.name }
+        // Pending(2) + Pending(2) = 4 -> 自动晋升活跃池。
+        assertEquals(TagPool.Active, byName.getValue("Google").pool)
+        assertEquals(0, byName.getValue("Google").pendingCount)
+        // Stale + Pending -> 视为近期复用复活回活跃池。
+        assertEquals(TagPool.Active, byName.getValue("账单").pool)
+        // Active + Pending -> 保持活跃并更新最近使用时间。
+        assertEquals(TagPool.Active, byName.getValue("AI").pool)
+        assertEquals(day(9), byName.getValue("AI").lastUsedAt)
+        assertEquals(setOf("谷歌", "消费账单", "人工智能"), plan.deletedKeys.toSet())
+        // m1 同时有 Google 和 谷歌 -> 去重后合并为 [Google, 账单]；m3 未变不进入更新集合。
+        assertEquals(listOf("Google", "账单"), plan.updatedMailTags["m1"])
+        assertEquals(listOf("AI"), plan.updatedMailTags["m2"])
+        assertNull(plan.updatedMailTags["m3"])
+    }
 }

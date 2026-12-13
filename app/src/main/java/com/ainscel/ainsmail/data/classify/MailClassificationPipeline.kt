@@ -3,8 +3,13 @@ package com.ainscel.ainsmail.data.classify
 import android.util.Log
 import com.ainscel.ainsmail.data.mail.MailLocalStore
 import com.ainscel.ainsmail.data.mail.MailSyncGate
+import com.ainscel.ainsmail.data.prefs.AiPreferences
+import com.ainscel.ainsmail.model.AI_CONCURRENCY_DEFAULT
+import com.ainscel.ainsmail.model.AI_CONCURRENCY_MAX
+import com.ainscel.ainsmail.model.AI_CONCURRENCY_MIN
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.TagCollectionMode
 import com.ainscel.ainsmail.security.SecretStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -17,6 +22,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -27,7 +34,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** 分类管道对本地库的窄端口，隔离 Room 实现便于纯 JVM 单测。 */
 interface ClassificationStore {
     val bodySaved: Flow<Unit>
-    suspend fun unclassifiedInboxMails(limit: Int): List<ClassifiableMail>
+    val headersInserted: Flow<Unit> get() = emptyFlow()
+    suspend fun unclassifiedInboxMails(limit: Int, windowLimit: Int = 0): List<ClassifiableMail>
     suspend fun findClassifiableMail(id: String): ClassifiableMail?
     suspend fun readMarkdown(id: String): String?
     suspend fun currentTagCatalog(): TagCatalog
@@ -42,6 +50,9 @@ interface ClassificationStore {
 sealed interface ClassificationStatus {
     /** 未配置密钥：不发起任何请求，列表静默不显示「分类中」。 */
     data object Unconfigured : ClassificationStatus
+
+    /** 方案 B 批量归纳尚未完成：暂停常规分类与打标，列表不显示「分类中」。 */
+    data object PausedForBootstrap : ClassificationStatus
 
     /** 已配置密钥且未暂停：后台队列可正常运行。 */
     data object Active : ClassificationStatus
@@ -62,9 +73,9 @@ data class ClassificationUiSnapshot(
 /**
  * 事件驱动的后台邮件分类管道：
  * - 监听 [ClassificationStore.bodySaved] 零延迟唤醒，空闲时零轮询挂起。
- * - 默认单并发（可配置最多 2 并发），当前打开的未分类信可通过 [prioritize] 插队优先处理。
- * - 网络/超时/429/5xx 走指数退避并在恢复联网/回前台时即时重试；401/402/模型错误立即暂停队列并仅上报一次提示，不空转。
- * - 监听配置变更流 [configChanged]，用户在设置页保存新密钥或模型后自动解除暂停并重载配置。
+ * - 支持动态并发（1～10，默认 4）与收件箱最新 N 封自动解析窗口上限；打开的信不受窗口限制可按需插队。
+ * - 支持方案 A（积极收集待定标签，活跃+待定达量自动关闭）与方案 B（选中即暂停常规分类，直到自动或手动批量归纳建池完成后恢复）。
+ * - 网络/超时/429/5xx 走指数退避；401/402/模型错误暂停并仅上报一次提示，配置代次防竞态。
  */
 class MailClassificationPipeline(
     private val store: ClassificationStore,
@@ -72,7 +83,12 @@ class MailClassificationPipeline(
     private val configProvider: suspend () -> DeepSeekConfig?,
     private val configChanged: Flow<Unit>,
     private val io: CoroutineDispatcher,
-    maxConcurrency: Int = DEFAULT_CONCURRENCY,
+    private val concurrencyProvider: () -> Int = { AI_CONCURRENCY_DEFAULT },
+    private val autoClassifyLimitProvider: () -> Int = { 0 },
+    private val collectionModeProvider: () -> TagCollectionMode = { TagCollectionMode.Off },
+    private val preferencesChanged: Flow<Unit> = emptyFlow(),
+    private val runAutoBootstrap: (suspend () -> TagAiActionResult)? = null,
+    private val onAfterCommit: suspend (TagCatalog) -> Unit = {},
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val isAccountDropped: (String) -> Boolean = MailSyncGate::isDropped,
     private val baseBackoffMs: Long = BASE_BACKOFF_MS,
@@ -80,7 +96,6 @@ class MailClassificationPipeline(
     private val minWaitMs: Long = MIN_WAIT_MS,
     private val logWarn: (String) -> Unit = { message -> Log.w(TAG, message) },
 ) {
-    private val concurrency = maxConcurrency.coerceIn(1, MAX_CONCURRENCY)
     private val stateLock = Mutex()
     private val priorityLock = Any()
     private val priorityQueue = ArrayDeque<String>()
@@ -95,6 +110,7 @@ class MailClassificationPipeline(
     private var coordinatorJob: Job? = null
     private var bodySignalJob: Job? = null
     private var configSignalJob: Job? = null
+    private var prefSignalJob: Job? = null
     private var onHalted: (HaltReason) -> Unit = {}
 
     private var hasApiKey = false
@@ -104,6 +120,7 @@ class MailClassificationPipeline(
     private var haltNotified = false
     private var consecutiveTransportFailures = 0
     private var globalHoldUntil = 0L
+    private var autoBootstrapAttempted = false
 
     @Volatile
     private var paused = true
@@ -122,10 +139,12 @@ class MailClassificationPipeline(
             bodySignalJob = null
             configSignalJob?.cancel()
             configSignalJob = null
+            prefSignalJob?.cancel()
+            prefSignalJob = null
         }
         if (bodySignalJob?.isActive != true) {
             bodySignalJob = scope.launch(io) {
-                store.bodySaved.collect {
+                merge(store.bodySaved, store.headersInserted).collect {
                     if (!paused) wake.trySend(Unit)
                 }
             }
@@ -135,6 +154,13 @@ class MailClassificationPipeline(
                 refreshConfig()
                 configChanged.collect {
                     onConfigUpdated()
+                }
+            }
+        }
+        if (prefSignalJob?.isActive != true) {
+            prefSignalJob = scope.launch(io) {
+                preferencesChanged.collect {
+                    onPreferencesUpdated()
                 }
             }
         }
@@ -150,7 +176,10 @@ class MailClassificationPipeline(
             return
         }
         val currentScope = scope ?: return
-        if (bodySignalJob?.isActive != true || configSignalJob?.isActive != true) {
+        if (bodySignalJob?.isActive != true ||
+            configSignalJob?.isActive != true ||
+            prefSignalJob?.isActive != true
+        ) {
             attach(currentScope)
         }
         coordinatorJob = currentScope.launch(io) {
@@ -171,7 +200,7 @@ class MailClassificationPipeline(
         wake.trySend(Unit)
     }
 
-    /** 将当前打开的邮件插到分类队首；若其正文尚未洗好，会留在优先位待 [ClassificationStore.bodySaved] 到达后立刻优先分类。 */
+    /** 将当前打开的邮件插到分类队首；即使超出自动解析上限窗口或正文尚未洗好，也能优先按需分类。 */
     fun prioritize(mailId: String) {
         if (mailId.isBlank()) return
         synchronized(priorityLock) {
@@ -205,9 +234,20 @@ class MailClassificationPipeline(
             haltNotified = false
             consecutiveTransportFailures = 0
             globalHoldUntil = 0L
+            autoBootstrapAttempted = false
             mailFailures.clear()
         }
         refreshConfig()
+        wake.trySend(Unit)
+    }
+
+    private suspend fun onPreferencesUpdated() {
+        stateLock.withLock {
+            if (collectionModeProvider() == TagCollectionMode.BatchBootstrap) {
+                autoBootstrapAttempted = false
+            }
+            publishSnapshotUnlocked()
+        }
         wake.trySend(Unit)
     }
 
@@ -238,11 +278,61 @@ class MailClassificationPipeline(
             val needConfig = stateLock.withLock { configDirty }
             if (needConfig) refreshConfig()
 
-            val runnable = stateLock.withLock {
+            val mode = collectionModeProvider()
+            val gate = stateLock.withLock {
                 pruneFinishedWorkersUnlocked()
-                !paused && online && hasApiKey && haltedReason == null
+                publishSnapshotUnlocked()
+                GateState(
+                    runnable = !paused && online && hasApiKey && haltedReason == null,
+                    bootstrapMode = mode == TagCollectionMode.BatchBootstrap,
+                    needAutoBootstrap = mode == TagCollectionMode.BatchBootstrap && !autoBootstrapAttempted,
+                    launchGen = configGeneration,
+                )
             }
-            if (!runnable) {
+            if (!gate.runnable) {
+                wake.receive()
+                continue
+            }
+
+            if (gate.bootstrapMode) {
+                // 方案 B：暂停常规分类与打标，尝试自动批量归纳一次（也可由用户在设置页手动触发）。
+                val bootstrapper = runAutoBootstrap
+                if (gate.needAutoBootstrap && bootstrapper != null) {
+                    val outcome = try {
+                        bootstrapper()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        logWarn("auto_bootstrap ${error.javaClass.simpleName}")
+                        TagAiActionResult.Failed(reason = error.javaClass.simpleName)
+                    }
+                    when (outcome) {
+                        is TagAiActionResult.Bootstrapped -> {
+                            stateLock.withLock {
+                                autoBootstrapAttempted = false
+                                publishSnapshotUnlocked()
+                            }
+                            continue
+                        }
+                        TagAiActionResult.NothingToProcess -> {
+                            // 尚无收件箱信头：挂起等 headersInserted 信号到来后再自动归纳。
+                            wake.receive()
+                            continue
+                        }
+                        is TagAiActionResult.Failed -> {
+                            if (outcome.haltReason != null) {
+                                handleHalted(outcome.haltReason, gate.launchGen)
+                            } else {
+                                stateLock.withLock { autoBootstrapAttempted = true }
+                            }
+                            wake.receive()
+                            continue
+                        }
+                        is TagAiActionResult.Backfilled,
+                        is TagAiActionResult.Organized,
+                        -> Unit
+                    }
+                }
                 wake.receive()
                 continue
             }
@@ -264,6 +354,7 @@ class MailClassificationPipeline(
                 }
             }
 
+            val concurrency = concurrencyProvider().coerceIn(AI_CONCURRENCY_MIN, AI_CONCURRENCY_MAX)
             val now = nowMillis()
             val slot = stateLock.withLock {
                 pruneFinishedWorkersUnlocked()
@@ -288,10 +379,12 @@ class MailClassificationPipeline(
                 stateLock.withLock {
                     pruneFinishedWorkersUnlocked()
                     val launchGen = configGeneration
+                    val currentLimit = concurrencyProvider().coerceIn(AI_CONCURRENCY_MIN, AI_CONCURRENCY_MAX)
                     for (mail in selection.toLaunch) {
-                        if (inFlight.size >= concurrency) break
+                        if (inFlight.size >= currentLimit) break
                         if (mail.id in inFlight) continue
                         if (paused || !online || !hasApiKey || haltedReason != null) break
+                        if (collectionModeProvider() == TagCollectionMode.BatchBootstrap) break
                         inFlight[mail.id] = workerScope.launch(io) {
                             runWorker(mail, launchGen)
                         }
@@ -313,7 +406,6 @@ class MailClassificationPipeline(
             if (retryDelay != null) {
                 withTimeoutOrNull(retryDelay.coerceAtLeast(minWaitMs)) { wake.receive() }
             } else {
-                // 队列完全空闲：彻底挂起等待 bodySaved / configChanged / prioritize 事件，零轮询。
                 wake.receive()
             }
         }
@@ -333,12 +425,8 @@ class MailClassificationPipeline(
                 synchronized(priorityLock) { priorityQueue.remove(priorityId) }
                 continue
             }
-            if (!mail.bodyReady) {
-                // 正文还没洗好：保留在优先队列，等 bodySaved 信号到达后再立即分类。
-                continue
-            }
+            if (!mail.bodyReady) continue
             synchronized(priorityLock) { priorityQueue.remove(priorityId) }
-            // 用户主动打开的邮件允许突破之前的暂搁与退避。
             stateLock.withLock {
                 val removed = mailFailures.remove(priorityId)
                 if (removed?.parked == true) publishSnapshotUnlocked()
@@ -352,7 +440,8 @@ class MailClassificationPipeline(
             return CandidateSelection(toLaunch = chosen, earliestRetryDelayMs = null)
         }
 
-        val candidates = store.unclassifiedInboxMails(SCAN_LIMIT)
+        val windowLimit = autoClassifyLimitProvider().coerceAtLeast(0)
+        val candidates = store.unclassifiedInboxMails(limit = SCAN_LIMIT, windowLimit = windowLimit)
         var earliestRetryAt = Long.MAX_VALUE
         stateLock.withLock {
             for (mail in candidates) {
@@ -400,15 +489,19 @@ class MailClassificationPipeline(
                 timeMillis = fresh.timeMillis,
                 markdown = markdown,
                 catalog = catalog,
+                aggressiveTagging = collectionModeProvider() == TagCollectionMode.AggressivePerMail,
             )
             when (val result = classifier.classify(input)) {
                 is ClassificationResult.Ok -> {
-                    store.commitModelClassification(
+                    val committed = store.commitModelClassification(
                         id = fresh.id,
                         type = result.type,
                         tags = result.tags,
                         nowMillis = nowMillis(),
                     )
+                    if (committed) {
+                        onAfterCommit(store.currentTagCatalog())
+                    }
                     stateLock.withLock {
                         val removed = mailFailures.remove(fresh.id)
                         consecutiveTransportFailures = 0
@@ -512,6 +605,7 @@ class MailClassificationPipeline(
         val status = when {
             !hasApiKey -> ClassificationStatus.Unconfigured
             haltedReason != null -> ClassificationStatus.Halted(haltedReason!!)
+            collectionModeProvider() == TagCollectionMode.BatchBootstrap -> ClassificationStatus.PausedForBootstrap
             else -> ClassificationStatus.Active
         }
         val parked = if (mailFailures.isEmpty()) {
@@ -545,6 +639,13 @@ class MailClassificationPipeline(
         for (job in running) job.cancel()
     }
 
+    private data class GateState(
+        val runnable: Boolean,
+        val bootstrapMode: Boolean,
+        val needAutoBootstrap: Boolean,
+        val launchGen: Long,
+    )
+
     private data class SlotCheck(
         val available: Int,
         val activeCount: Int,
@@ -564,8 +665,6 @@ class MailClassificationPipeline(
 
     companion object {
         private const val TAG = "AinsmailClassify"
-        const val DEFAULT_CONCURRENCY = 1
-        const val MAX_CONCURRENCY = 2
         private const val SCAN_LIMIT = 40
         private const val MAX_PRIORITY_QUEUE = 8
         private const val MAX_INVALID_OUTPUT_ATTEMPTS = 3
@@ -578,9 +677,10 @@ class MailClassificationPipeline(
 /** 将 [MailLocalStore] 适配为 [ClassificationStore]，保持单向依赖。 */
 fun MailLocalStore.asClassificationStore(): ClassificationStore = object : ClassificationStore {
     override val bodySaved: Flow<Unit> = this@asClassificationStore.bodySaved
+    override val headersInserted: Flow<Unit> = this@asClassificationStore.headersInserted
 
-    override suspend fun unclassifiedInboxMails(limit: Int): List<ClassifiableMail> =
-        this@asClassificationStore.unclassifiedInboxMails(limit)
+    override suspend fun unclassifiedInboxMails(limit: Int, windowLimit: Int): List<ClassifiableMail> =
+        this@asClassificationStore.unclassifiedInboxMails(limit, windowLimit)
 
     override suspend fun findClassifiableMail(id: String): ClassifiableMail? =
         this@asClassificationStore.findClassifiableMail(id)
@@ -599,17 +699,39 @@ fun MailLocalStore.asClassificationStore(): ClassificationStore = object : Class
     ): Boolean = this@asClassificationStore.commitModelClassification(id, type, tags, nowMillis)
 }
 
-/** 默认装配的分类管道工厂，统一从 [SecretStore] 读取密钥并订阅变更。 */
+/** 默认装配的分类管道工厂，统一联动 [SecretStore]、[AiPreferences] 与 [TagPoolAiService]。 */
 fun createMailClassificationPipeline(
     store: MailLocalStore,
     secrets: SecretStore,
+    aiPrefs: AiPreferences,
+    classifier: MailClassifier,
+    tagAiService: TagPoolAiService,
     io: CoroutineDispatcher,
-    maxConcurrency: Int = MailClassificationPipeline.DEFAULT_CONCURRENCY,
 ): MailClassificationPipeline = MailClassificationPipeline(
     store = store.asClassificationStore(),
-    classifier = DeepSeekClassifier(secrets, io),
+    classifier = classifier,
     configProvider = { secrets.readDeepSeekConfig() },
     configChanged = secrets.secretsChanged,
     io = io,
-    maxConcurrency = maxConcurrency,
+    concurrencyProvider = { aiPrefs.concurrency.value },
+    autoClassifyLimitProvider = { aiPrefs.autoClassifyLimit.value },
+    collectionModeProvider = { aiPrefs.tagCollectionMode.value },
+    preferencesChanged = merge(
+        aiPrefs.concurrency.asUnitSignal(),
+        aiPrefs.autoClassifyLimit.asUnitSignal(),
+        aiPrefs.tagCollectionMode.asUnitSignal(),
+    ),
+    runAutoBootstrap = tagAiService::bootstrapPendingTags,
+    onAfterCommit = { catalog -> aiPrefs.maybeAutoCloseModeA(catalog) },
 )
+
+private fun <T> Flow<T>.asUnitSignal(): Flow<Unit> = kotlinx.coroutines.flow.flow {
+    var first = true
+    collect {
+        if (first) {
+            first = false
+        } else {
+            emit(Unit)
+        }
+    }
+}
