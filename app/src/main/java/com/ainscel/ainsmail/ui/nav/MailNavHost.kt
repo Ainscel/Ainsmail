@@ -115,6 +115,7 @@ internal fun MailNavHost(
                             backStack.removeAll { it is MailDetailRoute }
                         },
                         onSettledWidthChanged = reader::onSettledWidthChanged,
+                        onSettledHeaderHeightChanged = reader::onSettledHeaderHeightChanged,
                     )
                 }
             }

@@ -54,6 +54,9 @@ class MailBodyPipeline(
     @Volatile
     private var paused = true
 
+    @Volatile
+    private var pendingReset = false
+
     private var openAccount: String? = null
     private var imap: Store? = null
 
@@ -61,12 +64,10 @@ class MailBodyPipeline(
         this.scope = scope
     }
 
-    /** 回到前台时清掉上一轮的退避，重新扫未处理的信。 */
+    /** 回到前台时标记在 IO 线程清掉上一轮的退避，重新扫未处理的信。 */
     fun resume(onNeedsReauth: (String) -> Unit) {
         this.onNeedsReauth = onNeedsReauth
-        failures.clear()
-        accountHold.clear()
-        reauthSent.clear()
+        pendingReset = true
         paused = false
         if (job?.isActive == true) {
             wake.trySend(Unit)
@@ -129,6 +130,12 @@ class MailBodyPipeline(
                 closeConnection()
                 wake.receive()
                 continue
+            }
+            if (pendingReset) {
+                pendingReset = false
+                failures.clear()
+                accountHold.clear()
+                reauthSent.clear()
             }
             val task = nextTask()
             if (task == null) {

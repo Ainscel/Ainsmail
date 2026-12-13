@@ -36,15 +36,15 @@ internal class TouchGatedFrameLayout(context: Context) : FrameLayout(context) {
 
     fun bindWebView(web: WebView) {
         if (boundWebView === web) {
-            headerScroll?.syncToScrollY(web.scrollY)
+            if (interactive) headerScroll?.syncToScrollY(web.scrollY)
             return
         }
         boundWebView?.setOnScrollChangeListener(null)
         boundWebView = web
         web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            headerScroll?.syncToScrollY(scrollY)
+            if (interactive) headerScroll?.syncToScrollY(scrollY)
         }
-        headerScroll?.syncToScrollY(web.scrollY)
+        if (interactive) headerScroll?.syncToScrollY(web.scrollY)
     }
 
     fun unbindWebView(web: WebView) {
@@ -83,11 +83,13 @@ class MailWebHost private constructor() {
     private var activeToken: Long = -1L
     private var pendingLoad: PendingLoad? = null
     private var lastLoadedWidthPx: Int = 0
+    private var lastLoadedHeaderHeightPx: Int = 0
     private var measuredHeaderMailId: String? = null
     private var measuredHeaderHeightPx: Int = 0
 
     val isCreated: Boolean get() = webView != null
     val loadedWidthPx: Int get() = lastLoadedWidthPx
+    val loadedHeaderHeightPx: Int get() = lastLoadedHeaderHeightPx
 
     /** 空闲窗口创建唯一实例。失败返回 false，调用方等到下一次忙→闲再重试。 */
     fun create(activityContext: Context): Boolean {
@@ -234,6 +236,7 @@ class MailWebHost private constructor() {
         activeToken = -1L
         pendingLoad = null
         lastLoadedWidthPx = 0
+        lastLoadedHeaderHeightPx = 0
         measuredHeaderMailId = null
         measuredHeaderHeightPx = 0
         val web = webView ?: return
@@ -248,6 +251,7 @@ class MailWebHost private constructor() {
         activeToken = -1L
         pendingLoad = null
         lastLoadedWidthPx = 0
+        lastLoadedHeaderHeightPx = 0
         measuredHeaderMailId = null
         measuredHeaderHeightPx = 0
         val web = webView ?: return
@@ -277,6 +281,7 @@ class MailWebHost private constructor() {
     private fun dispatchLoad(web: WebView, request: PendingLoad, widthPx: Int) {
         if (activeToken != request.loadToken) return
         lastLoadedWidthPx = widthPx
+        lastLoadedHeaderHeightPx = measuredHeaderHeightPx
         val density = web.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
         val headerSpacerDp = (measuredHeaderHeightPx / density).roundToInt()
         val viewportWidthDp = (widthPx / density).roundToInt()
@@ -286,6 +291,7 @@ class MailWebHost private constructor() {
             viewportWidthDp = viewportWidthDp,
         )
         web.stopLoading()
+        web.scrollTo(0, 0)
         web.settings.blockNetworkImage = !request.allowsImages
         web.setInitialScale(0)
         web.webViewClient = LoadClient(request.loadToken, request.onFirstFrame)

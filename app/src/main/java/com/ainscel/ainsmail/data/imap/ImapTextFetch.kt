@@ -44,7 +44,7 @@ fun fetchTextBody(store: Store, folderPath: String, uid: Long): TextBodyFetch {
         }
     } catch (error: Exception) {
         val message = error.message.orEmpty()
-        if (looksLikeAuthFailure(message)) {
+        if (isAuthFailure(error)) {
             TextBodyFetch.NeedsReauth
         } else {
             TextBodyFetch.Failed(error.javaClass.simpleName + ": " + message.take(120))

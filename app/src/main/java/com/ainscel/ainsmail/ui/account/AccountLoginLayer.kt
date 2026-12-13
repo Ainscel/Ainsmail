@@ -28,6 +28,10 @@ internal fun AccountLoginLayer(
     val savedMessage = stringResource(R.string.account_saved)
     val failureMessage = login.state.failure?.let { accountErrorText(it) }
     val sheet = login.state.sheet
+    LaunchedEffect(login.state.directGmailAccount) {
+        val address = login.state.directGmailAccount ?: return@LaunchedEffect
+        login.launchDirectGmail(activity, address)
+    }
     LaunchedEffect(login.state.accountPickerRequest) {
         val intent = login.state.accountPickerRequest ?: return@LaunchedEffect
         login.onAccountPickerLaunched()
@@ -54,7 +58,7 @@ internal fun AccountLoginLayer(
         ProviderLoginDialog(
             gmailReady = login.state.gmailReady,
             onQq = { login.openQq() },
-            onGmail = { login.startGmail(activity) },
+            onGmail = { login.startGmail() },
             onDismiss = login::dismissSheet,
         )
     }

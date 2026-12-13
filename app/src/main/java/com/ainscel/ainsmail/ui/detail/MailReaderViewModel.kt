@@ -55,6 +55,7 @@ class MailReaderViewModel(
     private var lastShownToken: Long = 0L
     private var lastHandoffMarkdown: String? = null
     private var lastLoadedWidthPx: Int = 0
+    private var lastLoadedHeaderHeightPx: Int = 0
 
     var uiState by mutableStateOf(ReaderUiState(webCreated = initialWebCreated))
         private set
@@ -80,6 +81,7 @@ class MailReaderViewModel(
         cachedHtml = null
         lastHandoffMarkdown = null
         lastShownToken = 0L
+        lastLoadedHeaderHeightPx = 0
         policy.onOpen(id, sample)
         if (sample) {
             bodyPhase = BodyPhase.Ready
@@ -109,6 +111,7 @@ class MailReaderViewModel(
         imagesBusy = false
         lastHandoffMarkdown = null
         lastShownToken = 0L
+        lastLoadedHeaderHeightPx = 0
         policy.onClose()
         publish()
     }
@@ -120,6 +123,7 @@ class MailReaderViewModel(
         imagesBusy = false
         lastHandoffMarkdown = null
         lastShownToken = 0L
+        lastLoadedHeaderHeightPx = 0
         policy.onCacheCleared()
         val id = openedId
         if (id == null || isSample) {
@@ -198,11 +202,26 @@ class MailReaderViewModel(
     /** 宽屏分栏拖动停稳后，如栏宽相对上次加载有明显变化，用内存 HTML 重适配缩放。 */
     fun onSettledWidthChanged(widthPx: Int) {
         val id = openedId ?: return
-        if (widthPx <= 0 || isSample || !policy.isShowingHtml(id)) return
-        if (lastLoadedWidthPx > 0 && abs(widthPx - lastLoadedWidthPx) <= WIDTH_RELOAD_SLOP_PX) return
+        if (widthPx <= 0 || isSample) return
+        if (!policy.isShowingHtml(id) && !policy.hasActiveLoad(id)) return
+        if (lastLoadedWidthPx <= 0 || abs(widthPx - lastLoadedWidthPx) <= WIDTH_RELOAD_SLOP_PX) return
         lastLoadedWidthPx = widthPx
         policy.onSettledWidthChanged(id)
         idleTick++
+    }
+
+    /** 标题高度在停稳后发生明显变化（如分栏改宽导致主题换行数变化），同步重适配顶部占位。 */
+    fun onSettledHeaderHeightChanged(mailId: String, heightPx: Int) {
+        if (openedId != mailId || heightPx <= 0 || isSample) return
+        if (!policy.isShowingHtml(mailId) && !policy.hasActiveLoad(mailId)) return
+        if (lastLoadedHeaderHeightPx <= 0 || abs(heightPx - lastLoadedHeaderHeightPx) <= WIDTH_RELOAD_SLOP_PX) return
+        lastLoadedHeaderHeightPx = heightPx
+        policy.onSettledWidthChanged(mailId)
+        idleTick++
+    }
+
+    fun cancelPendingWebLoad(token: Long) {
+        policy.onLoadCancelled(token)
     }
 
     fun onInteractionBusy() {
@@ -218,20 +237,22 @@ class MailReaderViewModel(
     fun onWebCreated(ok: Boolean) {
         val notifyOriginal = policy.onCreateResult(ok)
         publish(
-            hint = if (notifyOriginal) ReaderHint(ReaderHintKind.OriginalFailed, System.nanoTime()) else null,
+            hint = if (notifyOriginal) ReaderHint(ReaderHintKind.OriginalFailed, System.nanoTime()) else uiState.hint,
         )
         if (ok) idleTick++
     }
 
-    fun onWebFirstFrame(token: Long, ok: Boolean, loadedWidthPx: Int) {
+    fun onWebFirstFrame(token: Long, ok: Boolean, loadedWidthPx: Int, loadedHeaderHeightPx: Int = 0) {
         when (val outcome = policy.onLoadFinished(token, ok)) {
             is ReaderWebPolicy.LoadOutcome.Shown -> {
                 if (loadedWidthPx > 0) lastLoadedWidthPx = loadedWidthPx
+                if (loadedHeaderHeightPx > 0) lastLoadedHeaderHeightPx = loadedHeaderHeightPx
                 // 仅当当前界面真的在展示 Markdown 时才做淡出交接；从 LoadingHtml 或同封刷新直接切入。
                 val wasMarkdown = uiState.body is ReaderBodyState.Markdown
                 lastHandoffMarkdown = if (wasMarkdown) markdownText else null
                 lastShownToken = outcome.token
                 publish()
+                if (policy.hasPendingImmediateLoad()) idleTick++
             }
             ReaderWebPolicy.LoadOutcome.OriginalFailed -> {
                 publish(hint = ReaderHint(ReaderHintKind.OriginalFailed, System.nanoTime()))
@@ -244,6 +265,7 @@ class MailReaderViewModel(
     fun onWebReleased() {
         policy.onReleased()
         lastLoadedWidthPx = 0
+        lastLoadedHeaderHeightPx = 0
         lastHandoffMarkdown = null
         lastShownToken = 0L
         publish()

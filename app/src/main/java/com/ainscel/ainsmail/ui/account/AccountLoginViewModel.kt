@@ -46,6 +46,7 @@ data class LoginUiState(
     val gmailReady: Boolean = false,
     val saving: Boolean = false,
     val waitingForGoogle: Boolean = false,
+    val directGmailAccount: String? = null,
     val accountPickerRequest: Intent? = null,
     val authorizationRequest: IntentSenderRequest? = null,
     val failure: AccountError? = null,
@@ -140,46 +141,51 @@ class AccountLoginViewModel(
     /**
      * 启动 Gmail 登录。
      * [accountAddress] 为空时先拉起系统 Google 账号选择器，避免 Play 自动静默复用上次已授权账号；
-     * 重新登录过期账号时传入原邮箱，直接为该账号续期。
+     * 重新登录过期账号时传入原邮箱，交由当前活跃页面直接发起定向续期，不跨挂起持有 Activity。
      */
-    fun startGmail(activity: Activity, accountAddress: String? = null) {
-        if (state.waitingForGoogle ||
+    fun startGmail(accountAddress: String? = null) {
+        if (gmailInFlight ||
+            state.waitingForGoogle ||
             state.saving ||
+            state.directGmailAccount != null ||
             state.authorizationRequest != null ||
             state.accountPickerRequest != null
         ) {
             return
         }
+        gmailInFlight = true
         val fixedAddress = accountAddress?.trim()?.takeIf { it.isNotEmpty() }
+        state = state.copy(
+            sheet = LoginSheet.None,
+            waitingForGoogle = true,
+            failure = null,
+            directGmailAccount = null,
+            accountPickerRequest = null,
+            authorizationRequest = null,
+        )
         gmailJob = viewModelScope.launch {
             val ready = withContext(io) { book.gmailReady() }
             if (!ready) {
                 LoginLog.w("start_gmail", "client_not_configured")
-                state = state.failed(AccountError.NotConfigured)
+                fail(AccountError.NotConfigured)
                 return@launch
             }
-            gmailInFlight = true
             if (fixedAddress == null) {
-                state = state.copy(
-                    sheet = LoginSheet.None,
-                    waitingForGoogle = true,
-                    failure = null,
-                    accountPickerRequest = login.accountPickerIntent(),
-                    authorizationRequest = null,
-                )
+                state = state.copy(accountPickerRequest = login.accountPickerIntent())
             } else {
-                state = state.copy(
-                    sheet = LoginSheet.None,
-                    waitingForGoogle = true,
-                    failure = null,
-                    accountPickerRequest = null,
-                    authorizationRequest = null,
-                )
-                authorizeGmail(
-                    activity = activity,
-                    account = SystemAccount(fixedAddress, GoogleAndroidLogin.GOOGLE_ACCOUNT_TYPE),
-                )
+                state = state.copy(directGmailAccount = fixedAddress)
             }
+        }
+    }
+
+    fun launchDirectGmail(activity: Activity, accountAddress: String) {
+        state = state.copy(directGmailAccount = null)
+        if (!gmailInFlight) return
+        gmailJob = viewModelScope.launch {
+            authorizeGmail(
+                activity = activity,
+                account = SystemAccount(accountAddress, GoogleAndroidLogin.GOOGLE_ACCOUNT_TYPE),
+            )
         }
     }
 
@@ -273,6 +279,7 @@ class AccountLoginViewModel(
         gmailInFlight = false
         state = state.copy(
             waitingForGoogle = false,
+            directGmailAccount = null,
             accountPickerRequest = null,
             authorizationRequest = null,
         )
@@ -319,6 +326,7 @@ class AccountLoginViewModel(
             state = state.copy(
                 sheet = LoginSheet.None,
                 waitingForGoogle = false,
+                directGmailAccount = null,
                 accountPickerRequest = null,
                 authorizationRequest = null,
                 failure = null,
@@ -370,6 +378,7 @@ class AccountLoginViewModel(
 private fun LoginUiState.failed(reason: AccountError): LoginUiState = copy(
     saving = false,
     waitingForGoogle = false,
+    directGmailAccount = null,
     accountPickerRequest = null,
     authorizationRequest = null,
     failure = reason,

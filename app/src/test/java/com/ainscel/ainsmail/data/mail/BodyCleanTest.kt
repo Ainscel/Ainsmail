@@ -292,4 +292,33 @@ class BodyCleanTest {
         assertFalse(safe.contains("alert"))
         assertFalse(safe.contains("evil.example"))
     }
+
+    @Test
+    fun blocksEscapedAndSpacedImportantPositionFixedAndHandlesUppercaseHttps() {
+        val css = sanitizeStylesheet(
+            """
+            .a { position: fix\65 d; color: red; }
+            .b { position: fixed ! important; font-weight: bold; }
+            .c { position: fi\000078ed; padding: 4px; }
+            """.trimIndent(),
+        )
+        assertEquals(".a{color:red}.b{font-weight:bold}.c{padding:4px}", css)
+        assertFalse(css.contains("position:"))
+
+        val imgHtml = """<p><img src="HTTPS://cdn.example/upper.png" alt="大图"></p>"""
+        val blocked = sanitizeMailHtml(imgHtml, loadRemoteImages = false)
+        assertTrue(htmlHasBlockedImages(blocked))
+        val allowed = sanitizeMailHtml(imgHtml, loadRemoteImages = true)
+        assertTrue(allowed.contains("HTTPS://cdn.example/upper.png"))
+        assertFalse(htmlHasBlockedImages(allowed))
+
+        val nestedHidden = """
+            <div style="background-color:#ffffff">
+              <div><p><span style="color:#fff">深层同色</span>可见</p></div>
+            </div>
+        """.trimIndent()
+        val cleaned = sanitizeMailHtml(nestedHidden)
+        assertFalse(cleaned.contains("深层同色"))
+        assertTrue(cleaned.contains("可见"))
+    }
 }

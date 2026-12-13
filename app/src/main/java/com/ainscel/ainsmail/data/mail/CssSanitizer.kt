@@ -4,6 +4,7 @@ private const val MAX_CSS_CHARS = 200_000
 private const val MAX_CSS_DEPTH = 4
 private val ALLOWED_AT_BLOCKS = setOf("media", "supports")
 private val PROPERTY_NAME = Regex("""^[a-z0-9-]+$""")
+private val IMPORTANT_SUFFIX = Regex("""!\s*important\s*$""")
 
 /**
  * 对邮件里的 <style> 样式表做线性扫描清洗。
@@ -133,7 +134,10 @@ private fun isSafeDeclaration(prop: String, value: String): Boolean {
         .removePrefix("-o-")
     if (unprefixed == "behavior" || unprefixed == "binding") return false
     if (unprefixed == "position") {
-        val core = value.lowercase().removeSuffix("!important").trim()
+        val core = decodeCssEscapes(value)
+            .lowercase()
+            .replace(IMPORTANT_SUFFIX, "")
+            .trim()
         if (core == "fixed") return false
     }
     return isSafeCssValue(value)
@@ -211,7 +215,7 @@ internal fun decodeCssEscapes(input: String): String {
         }
         if (hexEnd > i) {
             val codePoint = input.substring(i, hexEnd).toIntOrNull(16)
-            if (codePoint != null && codePoint in 1..0x10FFFF && !Character.isSurrogate(codePoint.toChar())) {
+            if (codePoint != null && codePoint in 1..0x10FFFF && codePoint !in 0xD800..0xDFFF) {
                 out.appendCodePoint(codePoint)
             }
             i = hexEnd

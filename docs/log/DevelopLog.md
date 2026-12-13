@@ -667,3 +667,12 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 同步更新 `docs/prd/需求文档.md`（版本 0.4），消除与最新实现逻辑不一致的过时描述。
 
 - 更新第 2、4.2、5.2、7.7、8.1、9.1～9.3、11.2 及第 13 节验收：补齐 Gmail 多账号选号、多账号并发首拉与双栈回退、手动刷新入口、宽屏默认 40%/60% 与分界线拖动冻结标题与正文宽度、正文全屏按钮移至右下角操作列最下方、显示设置外链图片自动加载开关、WebView 前台门控与后台直接释放、已就绪切信零 Markdown 闪烁，以及 Gmail 单引擎标题联动滚动与宽表格正文独立缩放策略。
+
+## 2026-12-13 15:56
+
+完成 Task 3.1 / 3.2 代码审查并按 4 阶段全量修复审查发现的 9 项 Bug、5 项架构问题与 3 项性能/细节优化。
+
+- **HTML/CSS 清洗与包装**：`CssSanitizer` 对 `position: fixed` 先做转义解码并兼容 `! important` 空格，修复辅助平面码点代理项截断；`BodyClean.removeHidden` 改为 $O(N)$ 单遍 DFS 透传背景色，兼容大写 `HTTPS://` 外链图；`MailHtmlWrapper` 宽度扫描跳过 `<style>`、`<img>`、`max-width` 与百分比，并在正文后追加 `#ainsmail-guard` 尾置保护样式防止邮件 CSS 破坏单引擎滚动与顶部占位。
+- **阅读器状态机与单 WebView 宿主**：`ReaderWebPolicy` 新增 `expectHtmlOnOpen` 与 `activeLoadAllowsImages` / `onLoadCancelled`，修复 Markdown → HTML 淡出交接失效闪白屏、自动加载图片并发吞重载及取消泄漏 token；`MailWebHost` / `MailDetailPane` 修复宽屏同标题切信 `onGloballyPositioned` 不重触发导致的白屏死锁、旧 `scrollY` 顶飞新标题、长按选词拖动误滚底层正文、分栏停稳标题高度重适配与 `FadingMarkdownCover` 滚动位跳顶；`ReaderLifecycleEffect` 去掉后台释放对 Compose 重组的依赖，后台超时与后台 `onTrimMemory` 直接在主线程释放 WebView。
+- **并发安全、单连接刷新与依赖收口**：`MailBodyPipeline.resume` 改由 IO 协程单线程清空退避集合；`SniVerifiedSslSocketFactory` 全重载强制设置 `SNIHostName` 并将 `AuthenticationFailedException` 纳入鉴权失败判定；`MailLiveSync.watch` 支持首轮拉取完成回调，移除冗余 `refreshScope`，手动刷新单条连接直入 IDLE；`AccountLoginViewModel` 入口同步防重入且不再跨挂起持有 `Activity`；新增 `AppGraph.shared` 统一持有长生命周期依赖，避免配置变更后与 ViewModel 实例分裂。
+- 补全 `ReaderWebPolicyTest`、`MailHtmlWrapperTest`、`BodyCleanTest` 回归用例；`:app:testDebugUnitTest`（115 项）与 `:app:compileDebugKotlin` 全部通过。

@@ -26,7 +26,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -70,9 +69,11 @@ fun MailDetailPane(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onSettledWidthChanged: (Int) -> Unit,
+    onSettledHeaderHeightChanged: (String, Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val fullscreen = LocalDetailFullscreen.current
+    val splitResize = LocalSplitResize.current
     Box(modifier.fillMaxSize()) {
         if (detail == null) {
             Box(
@@ -107,13 +108,21 @@ fun MailDetailPane(
 
         var fadedToken by remember(mailId) { mutableLongStateOf(-1L) }
         val handoffMarkdown = htmlReady?.handoffMarkdown?.takeIf { fadedToken != htmlReady.loadToken }
+        val markdownScroll = remember(mailId) { ScrollState(0) }
         val headerScroll = remember(mailId) { DetailHeaderScrollState() }
         val showFloatingHeader = showHtml || activeBody is ReaderBodyState.LoadingHtml
         val onHeaderHeight: (Int) -> Unit = { heightPx ->
             if (heightPx > 0) {
                 headerScroll.updateHeaderHeight(heightPx)
                 webHost.onHeaderMetrics(mailId, heightPx)
+                if (splitResize?.isResizing() != true) {
+                    onSettledHeaderHeightChanged(mailId, heightPx)
+                }
             }
+        }
+        // 非原版式态（如切信、清缓存或退回 Markdown）时复位标题偏移，防止残留旧滚动偏移。
+        LaunchedEffect(mailId, showHtml) {
+            if (!showHtml) headerScroll.reset()
         }
         // 后台释放并重新创建 WebView 后，重放当前邮件已测得的标题高度，避免加载一直等高度回报。
         LaunchedEffect(mailId, reader.webCreated, headerScroll.headerHeightPx) {
@@ -145,6 +154,7 @@ fun MailDetailPane(
                         mailId = mailId,
                         detail = detail,
                         body = activeBody,
+                        scroll = markdownScroll,
                         bottomClearance = clearance,
                         onHeaderHeight = onHeaderHeight,
                     )
@@ -155,6 +165,7 @@ fun MailDetailPane(
                     mailId = mailId,
                     loadToken = htmlReady.loadToken,
                     markdown = handoffMarkdown,
+                    scroll = markdownScroll,
                     bottomClearance = clearance,
                     modifier = Modifier.padding(top = topOffset),
                     onFaded = { fadedToken = htmlReady.loadToken },
@@ -227,9 +238,12 @@ private fun DetailHeaderContent(
     modifier: Modifier = Modifier,
 ) {
     val currentHeightCallback = rememberUpdatedState(onHeaderHeight)
-    val currentMailId = rememberUpdatedState(mailId)
-    var reportedMailId by remember { mutableStateOf<String?>(null) }
-    var reportedHeight by remember { mutableIntStateOf(0) }
+    var measuredHeight by remember { mutableIntStateOf(0) }
+    // 宽屏切信若两封信标题完全一致或等高，onGloballyPositioned 可能不重触发；
+    // 通过 LaunchedEffect(mailId, measuredHeight) 确保每封信必回报一次已测高度。
+    LaunchedEffect(mailId, measuredHeight) {
+        if (measuredHeight > 0) currentHeightCallback.value(measuredHeight)
+    }
     Column(
         modifier
             .fillMaxWidth()
@@ -237,11 +251,8 @@ private fun DetailHeaderContent(
             .holdWidthUntilSettled()
             .onGloballyPositioned { coords ->
                 val height = coords.size.height
-                val activeId = currentMailId.value
-                if (height > 0 && (reportedMailId != activeId || reportedHeight != height)) {
-                    reportedMailId = activeId
-                    reportedHeight = height
-                    currentHeightCallback.value(height)
+                if (height > 0 && measuredHeight != height) {
+                    measuredHeight = height
                 }
             }
             .padding(horizontal = 20.dp, vertical = 16.dp),
@@ -296,6 +307,7 @@ private fun Modifier.forwardHeaderDragToWeb(
             val slop = viewConfiguration.touchSlop
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
+                if (down.isConsumed) return@awaitEachGesture
                 val startPos = coordsRef[0]?.localToWindow(down.position) ?: down.position
                 var lastY = startPos.y
                 var dragging = false
@@ -304,6 +316,8 @@ private fun Modifier.forwardHeaderDragToWeb(
                 while (true) {
                     val event = awaitPointerEvent()
                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    // 子级 SelectionContainer 选词拖动已消费手势时立即停止转发，避免带着底层正文一起滚。
+                    if (change.isConsumed) break
                     if (!change.pressed) {
                         if (dragging) {
                             val vy = -velocity.calculateVelocity().y
@@ -371,11 +385,11 @@ private fun MarkdownOrStatusCover(
     mailId: String,
     detail: MailDetailUi?,
     body: ReaderBodyState,
+    scroll: ScrollState,
     bottomClearance: Dp,
     onHeaderHeight: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scroll = remember(mailId) { ScrollState(0) }
     SelectionContainer(
         modifier
             .fillMaxSize()
@@ -422,6 +436,7 @@ private fun FadingMarkdownCover(
     mailId: String,
     loadToken: Long,
     markdown: String,
+    scroll: ScrollState,
     bottomClearance: Dp,
     onFaded: () -> Unit,
     modifier: Modifier = Modifier,
@@ -436,6 +451,7 @@ private fun FadingMarkdownCover(
         mailId = mailId,
         detail = null,
         body = ReaderBodyState.Markdown(markdown),
+        scroll = scroll,
         bottomClearance = bottomClearance,
         onHeaderHeight = {},
         modifier = modifier.graphicsLayer { this.alpha = alpha.value },

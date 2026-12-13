@@ -7,7 +7,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -31,6 +30,7 @@ import com.ainscel.ainsmail.ui.detail.ReaderHintKind
 import com.ainscel.ainsmail.ui.detail.ReaderWebPolicy
 import com.ainscel.ainsmail.ui.mailbox.MailboxViewModel
 import com.ainscel.ainsmail.ui.shell.OverlayController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -69,7 +69,23 @@ internal fun ReaderLifecycleEffect(
     var appForeground by remember {
         mutableStateOf(processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
-    var releaseTick by remember { mutableIntStateOf(0) }
+    // 供生命周期/内存回调同步读取最新前后台态，后台释放不依赖暂停中的 Compose 重组。
+    val foregroundRef = remember { booleanArrayOf(appForeground) }
+
+    fun releaseWebView(inForeground: Boolean) {
+        if (!webHost.isCreated) return
+        reader.onWebReleased()
+        if (!inForeground) {
+            webHost.destroy()
+            return
+        }
+        scope.launch {
+            withFrameNanos { }
+            if (!reader.uiState.webCreated) {
+                webHost.destroy()
+            }
+        }
+    }
 
     val listOrLayoutBusy = tracker.scrolling || tracker.resizing || overlay.animating
     LaunchedEffect(listOrLayoutBusy) {
@@ -102,8 +118,13 @@ internal fun ReaderLifecycleEffect(
                     reader.onWebReleased()
                     return@LaunchedEffect
                 }
-                val html = reader.cachedHtmlFor(work.mailId) ?: withContext(Dispatchers.IO) {
-                    mailStore.readHtml(work.mailId)
+                val html = reader.cachedHtmlFor(work.mailId) ?: try {
+                    withContext(Dispatchers.IO) {
+                        mailStore.readHtml(work.mailId)
+                    }
+                } catch (cancelled: CancellationException) {
+                    reader.cancelPendingWebLoad(work.token)
+                    throw cancelled
                 }
                 if (html == null || html.html.isBlank()) {
                     reader.onWebFirstFrame(work.token, ok = false, loadedWidthPx = 0)
@@ -115,7 +136,12 @@ internal fun ReaderLifecycleEffect(
                     allowsImages = html.allowsImages,
                     loadToken = work.token,
                 ) { token, ok ->
-                    reader.onWebFirstFrame(token, ok, webHost.loadedWidthPx)
+                    reader.onWebFirstFrame(
+                        token = token,
+                        ok = ok,
+                        loadedWidthPx = webHost.loadedWidthPx,
+                        loadedHeaderHeightPx = webHost.loadedHeaderHeightPx,
+                    )
                 }
             }
         }
@@ -127,18 +153,20 @@ internal fun ReaderLifecycleEffect(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     releaseJob?.cancel()
+                    foregroundRef[0] = true
                     appForeground = true
                     MailSyncGate.foreground = true
                     mailbox.setForeground(true)
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    foregroundRef[0] = false
                     appForeground = false
                     MailSyncGate.foreground = false
                     mailbox.setForeground(false)
                     releaseJob?.cancel()
                     releaseJob = scope.launch {
                         delay(MailWebHost.BACKGROUND_RELEASE_MS)
-                        releaseTick++
+                        releaseWebView(inForeground = foregroundRef[0])
                     }
                 }
                 else -> Unit
@@ -146,6 +174,7 @@ internal fun ReaderLifecycleEffect(
         }
         processLifecycle.addObserver(observer)
         if (processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            foregroundRef[0] = true
             appForeground = true
             MailSyncGate.foreground = true
             mailbox.setForeground(true)
@@ -153,6 +182,7 @@ internal fun ReaderLifecycleEffect(
         onDispose {
             releaseJob?.cancel()
             processLifecycle.removeObserver(observer)
+            foregroundRef[0] = false
             appForeground = false
             MailSyncGate.foreground = false
             mailbox.setForeground(false)
@@ -163,7 +193,7 @@ internal fun ReaderLifecycleEffect(
         val callbacks = object : ComponentCallbacks2 {
             override fun onConfigurationChanged(newConfig: Configuration) = Unit
             override fun onLowMemory() {
-                releaseTick++
+                releaseWebView(inForeground = foregroundRef[0])
             }
             @Suppress("DEPRECATION")
             override fun onTrimMemory(level: Int) {
@@ -172,25 +202,12 @@ internal fun ReaderLifecycleEffect(
                     level == ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
                     level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
                 ) {
-                    releaseTick++
+                    releaseWebView(inForeground = foregroundRef[0])
                 }
             }
         }
         appContext.registerComponentCallbacks(callbacks)
         onDispose { appContext.unregisterComponentCallbacks(callbacks) }
-    }
-
-    LaunchedEffect(releaseTick) {
-        if (releaseTick == 0 || !webHost.isCreated) return@LaunchedEffect
-        // 先让界面退回 Markdown 并摘除 AndroidView；
-        // 仅在前台（如低内存回调）才等下一帧，后台息屏没有 vsync，直接销毁避免拖到亮屏瞬间才误杀新状态。
-        reader.onWebReleased()
-        if (appForeground) {
-            withFrameNanos { }
-        }
-        if (!reader.uiState.webCreated) {
-            webHost.destroy()
-        }
     }
 
     ReaderHintEffect(

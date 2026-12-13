@@ -75,6 +75,7 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         private set
 
     private var createBlockedUntilNextIdle = false
+    private var expectHtmlOnOpen = false
     private var openMailId: String? = null
     private var openIsSample = false
     private var openHtmlReady = false
@@ -82,15 +83,22 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
     private var shownAllowsImages = false
     private var activeLoadMailId: String? = null
     private var activeLoadToken = 0L
+    private var activeLoadAllowsImages = false
     private var failedMailId: String? = null
     private var pendingWidthReload = false
     private var nextToken = 1L
 
     fun isShowingHtml(mailId: String): Boolean = webCreated && shownMailId == mailId
 
-    /** WebView 已就绪且本封将直接走 HTML 渲染（未失败），避免在首帧绘制前先闪出 Markdown。 */
+    fun hasActiveLoad(mailId: String): Boolean = activeLoadMailId == mailId && activeLoadToken > 0L
+
+    /**
+     * 仅在「打开本封时 WebView 已就绪」且本封将直接走 HTML 渲染时返回 true，
+     * 避免切信时闪出 Markdown；若打开时已在看 Markdown，则保持 Markdown 直到首帧就绪再淡出。
+     */
     fun isExpectingHtml(mailId: String): Boolean =
-        webCreated &&
+        expectHtmlOnOpen &&
+            webCreated &&
             !openIsSample &&
             openMailId == mailId &&
             openHtmlReady &&
@@ -109,6 +117,7 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         if (openMailId == mailId && openIsSample == isSample) return
         openMailId = mailId
         openIsSample = isSample
+        expectHtmlOnOpen = webCreated && !isSample
         openHtmlReady = false
         openHtmlAllowsImages = false
         originalBusy = false
@@ -116,6 +125,7 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         failedMailId = null
         activeLoadMailId = null
         activeLoadToken = 0L
+        activeLoadAllowsImages = false
         if (shownMailId != mailId) shownMailId = null
     }
 
@@ -139,10 +149,10 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         return OriginalAction.Queued
     }
 
-    /** 宽屏分栏拖动松手后栏宽发生变化，触发一次本地内存 HTML 重适配。 */
+    /** 宽屏分栏拖动松手后栏宽或标题高度发生变化，触发一次本地内存 HTML 重适配。 */
     fun onSettledWidthChanged(mailId: String) {
         if (!webCreated || openMailId != mailId || openIsSample || !openHtmlReady) return
-        if (shownMailId != mailId) return
+        if (shownMailId != mailId && activeLoadMailId != mailId) return
         pendingWidthReload = true
         failedMailId = null
     }
@@ -165,9 +175,18 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         val token = nextToken++
         activeLoadMailId = id
         activeLoadToken = token
+        activeLoadAllowsImages = openHtmlAllowsImages
         val immediate = !originalBusy
         pendingWidthReload = false
         return IdleWork.LoadHtml(mailId = id, token = token, immediate = immediate)
+    }
+
+    /** 调用方在真正派发给 WebView 前被协程取消，释放本次占位 token 但不记为失败。 */
+    fun onLoadCancelled(token: Long) {
+        if (token <= 0L || token != activeLoadToken) return
+        activeLoadToken = 0L
+        activeLoadMailId = null
+        activeLoadAllowsImages = false
     }
 
     /** 返回 true 表示这次创建失败中断了用户点击的「按原版式查看」，需要给提示。 */
@@ -188,8 +207,10 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         if (token <= 0L || token != activeLoadToken || activeLoadMailId != id || id == null) {
             return LoadOutcome.Ignored
         }
+        val loadedAllowsImages = activeLoadAllowsImages
         activeLoadToken = 0L
         activeLoadMailId = null
+        activeLoadAllowsImages = false
         if (!ok) {
             failedMailId = id
             val wasOriginal = originalBusy
@@ -197,7 +218,7 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
             return if (wasOriginal) LoadOutcome.OriginalFailed else LoadOutcome.Failed
         }
         shownMailId = id
-        shownAllowsImages = openHtmlAllowsImages
+        shownAllowsImages = loadedAllowsImages
         failedMailId = null
         originalBusy = false
         return LoadOutcome.Shown(id, token)
@@ -206,12 +227,14 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
     fun onClose() {
         openMailId = null
         openIsSample = false
+        expectHtmlOnOpen = false
         openHtmlReady = false
         openHtmlAllowsImages = false
         shownMailId = null
         shownAllowsImages = false
         activeLoadMailId = null
         activeLoadToken = 0L
+        activeLoadAllowsImages = false
         failedMailId = null
         pendingWidthReload = false
         originalBusy = false
@@ -224,6 +247,7 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
         shownAllowsImages = false
         activeLoadMailId = null
         activeLoadToken = 0L
+        activeLoadAllowsImages = false
         failedMailId = null
         pendingWidthReload = false
         originalBusy = false
@@ -232,10 +256,12 @@ internal class ReaderWebPolicy(initialWebCreated: Boolean = false) {
     fun onReleased() {
         webCreated = false
         createBlockedUntilNextIdle = false
+        expectHtmlOnOpen = false
         shownMailId = null
         shownAllowsImages = false
         activeLoadMailId = null
         activeLoadToken = 0L
+        activeLoadAllowsImages = false
         failedMailId = null
         pendingWidthReload = false
         originalBusy = false

@@ -173,4 +173,69 @@ class ReaderWebPolicyTest {
         assertFalse(policy.isExpectingHtml("m2"))
         assertTrue(policy.isShowingHtml("m2"))
     }
+
+    @Test
+    fun keepsMarkdownVisibleUntilFirstFrameWhenWebViewCreatedAfterOpen() {
+        val policy = ReaderWebPolicy(initialWebCreated = false)
+        policy.onOpen("m1", isSample = false)
+        policy.onHtmlAvailable("m1", allowsImages = false)
+        assertFalse(policy.isExpectingHtml("m1"))
+
+        assertEquals(ReaderWebPolicy.IdleWork.CreateWebView, policy.nextWork())
+        policy.onCreateResult(ok = true)
+        // 打开时 WebView 尚未建好，建好后仍应停留在 Markdown 直到首帧完成再淡出，不闪白屏。
+        assertFalse(policy.isExpectingHtml("m1"))
+
+        val load = policy.nextWork() as ReaderWebPolicy.IdleWork.LoadHtml
+        assertFalse(policy.isExpectingHtml("m1"))
+        assertTrue(policy.onLoadFinished(load.token, ok = true) is ReaderWebPolicy.LoadOutcome.Shown)
+        assertTrue(policy.isShowingHtml("m1"))
+    }
+
+    @Test
+    fun imageUpgradeDuringActiveLoadDoesNotSwallowReload() {
+        val policy = ReaderWebPolicy(initialWebCreated = true)
+        policy.onOpen("m1", isSample = false)
+        policy.onHtmlAvailable("m1", allowsImages = false)
+
+        val loadWithoutImages = policy.nextWork() as ReaderWebPolicy.IdleWork.LoadHtml
+        assertTrue(policy.hasActiveLoad("m1"))
+
+        // 首次加载未结束前，自动加载图片完成并更新为 allowsImages = true
+        policy.onHtmlAvailable("m1", allowsImages = true)
+        assertNull(policy.nextWork())
+
+        // 无图版本首帧到达后，应继续判定仍需加载带图版本
+        assertTrue(policy.onLoadFinished(loadWithoutImages.token, ok = true) is ReaderWebPolicy.LoadOutcome.Shown)
+        assertTrue(policy.hasPendingImmediateLoad())
+
+        val loadWithImages = policy.nextWork() as ReaderWebPolicy.IdleWork.LoadHtml
+        assertEquals("m1", loadWithImages.mailId)
+        assertTrue(policy.onLoadFinished(loadWithImages.token, ok = true) is ReaderWebPolicy.LoadOutcome.Shown)
+        assertFalse(policy.hasPendingImmediateLoad())
+        assertNull(policy.nextWork())
+    }
+
+    @Test
+    fun cancelledLoadAndMidLoadLayoutChangeAllowCleanRetry() {
+        val policy = ReaderWebPolicy(initialWebCreated = true)
+        policy.onOpen("m1", isSample = false)
+        policy.onHtmlAvailable("m1", allowsImages = false)
+
+        val first = policy.nextWork() as ReaderWebPolicy.IdleWork.LoadHtml
+        policy.onLoadCancelled(first.token)
+        assertFalse(policy.hasActiveLoad("m1"))
+
+        // 取消不计为失败，下一次空闲可立刻重试
+        val retry = policy.nextWork() as ReaderWebPolicy.IdleWork.LoadHtml
+        assertEquals("m1", retry.mailId)
+
+        // 加载中途发生栏宽/标题高度变化，完成后需再续接一次重载
+        policy.onSettledWidthChanged("m1")
+        assertTrue(policy.onLoadFinished(retry.token, ok = true) is ReaderWebPolicy.LoadOutcome.Shown)
+        assertTrue(policy.hasPendingImmediateLoad())
+        val layoutReload = policy.nextWork() as ReaderWebPolicy.IdleWork.LoadHtml
+        assertTrue(policy.onLoadFinished(layoutReload.token, ok = true) is ReaderWebPolicy.LoadOutcome.Shown)
+        assertNull(policy.nextWork())
+    }
 }

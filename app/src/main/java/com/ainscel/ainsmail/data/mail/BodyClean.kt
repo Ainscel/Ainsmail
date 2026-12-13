@@ -167,13 +167,34 @@ fun previewFromMarkdown(markdown: String): String {
 }
 
 private fun removeHidden(root: Element) {
-    val hidden = root.allElements.filter { it !== root && isHidden(it) }
-    for (element in hidden) element.remove()
+    val rootBg = elementBackground(root, declarations(root.attr("style")))
+    removeHiddenChildren(root, rootBg)
 }
 
-private fun isHidden(element: Element): Boolean {
+/** 自顶向下单遍 DFS 透传有效背景色，O(N) 剔除藏字节点，避免逐节点回溯祖先重复解析 style。 */
+private fun removeHiddenChildren(parent: Element, inheritedBg: String?) {
+    var child = parent.firstChild()
+    while (child != null) {
+        val next = child.nextSibling()
+        if (child is Element) {
+            val declared = declarations(child.attr("style"))
+            val effectiveBg = elementBackground(child, declared) ?: inheritedBg
+            if (isHidden(child, declared, effectiveBg)) {
+                child.remove()
+            } else {
+                removeHiddenChildren(child, effectiveBg)
+            }
+        }
+        child = next
+    }
+}
+
+private fun isHidden(
+    element: Element,
+    declared: Map<String, String>,
+    effectiveBg: String?,
+): Boolean {
     if (element.normalName() == "font" && element.attr("size").trim() == "0") return true
-    val declared = declarations(element.attr("style"))
     if (declared["display"] == "none") return true
     val visibility = declared["visibility"]
     if (visibility == "hidden" || visibility == "collapse") return true
@@ -183,22 +204,10 @@ private fun isHidden(element: Element): Boolean {
     if (fontSize != null && ZERO_FONT.matches(fontSize.replace(" ", ""))) return true
     val color = declared["color"]?.let(::parseColorToken) ?: parseColor(element.attr("color"))
     if (color == "transparent") return true
-    val background = elementBackground(element) ?: ancestorBackground(element)
-    return color != null && background != null && color == background
+    return color != null && effectiveBg != null && color == effectiveBg
 }
 
-/** 字色写在子节点、背景写在父节点时，同样当成藏起来的词。 */
-private fun ancestorBackground(element: Element): String? {
-    var parent = element.parent()
-    while (parent != null) {
-        elementBackground(parent)?.let { return it }
-        parent = parent.parent()
-    }
-    return null
-}
-
-private fun elementBackground(element: Element): String? {
-    val declared = declarations(element.attr("style"))
+private fun elementBackground(element: Element, declared: Map<String, String>): String? {
     declared["background-color"]?.let(::parseColorToken)?.let { return it }
     declared["background"]?.let(::colorInBackground)?.let { return it }
     return parseColor(element.attr("bgcolor"))
@@ -274,10 +283,10 @@ private fun rewriteImages(root: Element, loadRemoteImages: Boolean) {
         val alt = image.attr("alt").trim().ifEmpty { IMAGE_PLACEHOLDER }
         val src = image.attr("src").trim()
         when {
-            loadRemoteImages && src.startsWith("https://") -> {
+            loadRemoteImages && src.startsWith("https://", ignoreCase = true) -> {
                 if (image.attr("alt").isBlank()) image.attr("alt", alt)
             }
-            !loadRemoteImages && src.startsWith("https://") -> {
+            !loadRemoteImages && src.startsWith("https://", ignoreCase = true) -> {
                 val placeholder = Element("span")
                     .addClass(BLOCKED_IMAGE_CLASS)
                     .attr(BLOCKED_IMAGE_ATTR, "1")
@@ -326,12 +335,12 @@ private fun cleanAttributes(element: Element, loadRemoteImages: Boolean) {
             }
             key == "src" && name == "img" -> {
                 val src = attr.value.trim()
-                if (!src.startsWith("https://")) element.removeAttr(attr.key)
+                if (!src.startsWith("https://", ignoreCase = true)) element.removeAttr(attr.key)
             }
             key == "href" || key == "src" -> element.removeAttr(attr.key)
             key == "background" -> {
                 val value = attr.value.trim()
-                if (!(loadRemoteImages && value.startsWith("https://"))) element.removeAttr(attr.key)
+                if (!(loadRemoteImages && value.startsWith("https://", ignoreCase = true))) element.removeAttr(attr.key)
             }
             key !in SAFE_ATTRS -> element.removeAttr(attr.key)
         }

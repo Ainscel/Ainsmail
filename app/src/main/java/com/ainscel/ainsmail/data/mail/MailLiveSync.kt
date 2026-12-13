@@ -16,13 +16,12 @@ import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.security.AccountBook
 import jakarta.mail.Folder
 import jakarta.mail.Store
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -64,33 +63,29 @@ class MailLiveSync(
         }
     }
 
-    /** 手动刷新当前范围的远程夹（并发按账号拉取），供刷新按钮与后续下拉刷新共用。 */
-    suspend fun refreshScope(
-        accountIds: List<String>,
-        section: Section,
-    ): List<FirstSyncOutcome> {
-        if (accountIds.isEmpty()) return emptyList()
-        val folder = idleFolder(section)
-        return withContext(io) {
-            coroutineScope {
-                accountIds.map { accountId ->
-                    async { refreshAccount(accountId, folder, allowWindow = true) }
-                }.awaitAll()
-            }
-        }
-    }
-
-    /** 直到调用方取消。服务器没有 IDLE 的账号在这里改成 15 分钟拉同一夹。 */
+    /**
+     * 直到调用方取消。服务器没有 IDLE 的账号在这里改成 15 分钟拉同一夹。
+     * 所有账号完成首轮增量拉取（或首轮连接结束）后触发 [onInitialPullDone]，同一条连接直接进入 IDLE。
+     */
     suspend fun watch(
         accountIds: List<String>,
         section: Section,
         onHint: (FirstSyncOutcome) -> Unit,
+        onInitialPullDone: () -> Unit = {},
     ) {
+        if (accountIds.isEmpty()) {
+            onInitialPullDone()
+            return
+        }
         val folder = idleFolder(section)
+        val remaining = AtomicInteger(accountIds.size)
+        val notifyFirstPull: () -> Unit = {
+            if (remaining.decrementAndGet() == 0) onInitialPullDone()
+        }
         withContext(io) {
             coroutineScope {
                 for (accountId in accountIds) {
-                    launch { watchAccount(accountId, folder, onHint) }
+                    launch { watchAccount(accountId, folder, onHint, notifyFirstPull) }
                 }
             }
         }
@@ -124,11 +119,19 @@ class MailLiveSync(
         accountId: String,
         folder: RemoteFolder,
         onHint: (FirstSyncOutcome) -> Unit,
+        onFirstPullDone: () -> Unit,
     ) {
         val slot = MailSyncGate.slot(accountId)
         var imap: Store? = null
         var idleFolder: IMAPFolder? = null
         var paths: FolderPathCache? = null
+        var firstPullReported = false
+        fun markFirstPullDone() {
+            if (!firstPullReported) {
+                firstPullReported = true
+                onFirstPullDone()
+            }
+        }
         try {
             while (currentCoroutineContext().isActive && !MailSyncGate.isDropped(accountId)) {
                 var idling = false
@@ -167,6 +170,7 @@ class MailLiveSync(
                         }
                     }
                 }
+                markFirstPullDone()
                 if (!currentCoroutineContext().isActive || MailSyncGate.isDropped(accountId)) break
                 if (poll) {
                     closeStore(accountId, imap)
@@ -198,6 +202,7 @@ class MailLiveSync(
                 }
             }
         } finally {
+            markFirstPullDone()
             withContext(NonCancellable) {
                 releaseIdle(slot)
                 closeStore(accountId, imap)

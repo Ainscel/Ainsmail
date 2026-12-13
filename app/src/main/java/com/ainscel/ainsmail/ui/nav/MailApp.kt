@@ -34,21 +34,17 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.ainscel.ainsmail.R
+import com.ainscel.ainsmail.data.AppGraph
 import com.ainscel.ainsmail.data.SampleAccounts
 import com.ainscel.ainsmail.data.mail.FirstSyncOutcome
-import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailFirstSync
-import com.ainscel.ainsmail.data.mail.MailLiveSync
 import com.ainscel.ainsmail.data.mail.MailLocalStore
 import com.ainscel.ainsmail.data.mail.scheduleInboxSync
-import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.data.sampleCatalog
 import com.ainscel.ainsmail.data.sampleMails
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.Provider
 import com.ainscel.ainsmail.model.RemoteImageStyle
-import com.ainscel.ainsmail.security.AccountBook
-import com.ainscel.ainsmail.security.SecretStore
 import com.ainscel.ainsmail.ui.account.AccountLoginLayer
 import com.ainscel.ainsmail.ui.account.AccountLoginViewModel
 import com.ainscel.ainsmail.ui.detail.MailReaderViewModel
@@ -72,20 +68,14 @@ fun MailApp(
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
-    val secrets = remember { SecretStore.shared(appContext) }
-    val book = remember { AccountBook.shared(appContext, secrets) }
-    val display = remember { DisplayPreferences.shared(appContext) }
-    val mailStore = remember { MailLocalStore(appContext, Dispatchers.IO) }
-    val firstSync = remember(book, mailStore) { MailFirstSync(book, mailStore, Dispatchers.IO) }
-    val liveSync = remember(book, mailStore) { MailLiveSync(book, mailStore, Dispatchers.IO) }
-    val pipeline = remember(book, mailStore, display) {
-        MailBodyPipeline(
-            book = book,
-            store = mailStore,
-            io = Dispatchers.IO,
-            autoLoadRemoteImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
-        )
-    }
+    val graph = remember(appContext) { AppGraph.shared(appContext) }
+    val secrets = graph.secrets
+    val book = graph.book
+    val display = graph.display
+    val mailStore = graph.mailStore
+    val firstSync = graph.firstSync
+    val liveSync = graph.liveSync
+    val pipeline = graph.bodyPipeline
     val bodyWash = remember(pipeline) {
         BodyWash(
             attach = pipeline::attach,
@@ -94,7 +84,7 @@ fun MailApp(
             stop = pipeline::stop,
         )
     }
-    val mailboxFactory = remember(book, mailStore, firstSync, liveSync, display, bodyWash) {
+    val mailboxFactory = remember(graph, bodyWash) {
         MailboxViewModel.factory(
             accounts = SampleAccounts,
             mails = sampleMails(System.currentTimeMillis()),
@@ -102,13 +92,13 @@ fun MailApp(
             book = book,
             observeMails = mailStore::observeMails,
             syncAccounts = { ids -> initialSync(mailStore, firstSync, ids) },
-            refreshScope = { ids, section ->
-                liveSync.refreshScope(ids, section).mapNotNull { it.toHint() }
-            },
-            watchScope = { ids, section, onHint ->
-                liveSync.watch(ids, section) { outcome ->
-                    outcome.toHint()?.let(onHint)
-                }
+            watchScope = { ids, section, onHint, onInitialPullDone ->
+                liveSync.watch(
+                    accountIds = ids,
+                    section = section,
+                    onHint = { outcome -> outcome.toHint()?.let(onHint) },
+                    onInitialPullDone = onInitialPullDone,
+                )
             },
             pushSeen = liveSync::pushSeen,
             persistMails = mailStore::persistLocalMails,
@@ -121,7 +111,7 @@ fun MailApp(
     }
     val mailbox = viewModel<MailboxViewModel>(factory = mailboxFactory)
     val webHost = remember { MailWebHost.shared() }
-    val readerFactory = remember(pipeline, mailStore, mailbox, webHost) {
+    val readerFactory = remember(graph, mailbox, webHost) {
         MailReaderViewModel.factory(
             port = ReaderBodyPort(
                 prioritize = pipeline::prioritizeAndAwait,
@@ -215,9 +205,7 @@ fun MailApp(
                     display = display,
                     onRelogin = { account ->
                         when (account.provider) {
-                            Provider.Gmail -> (context as? Activity)?.let {
-                                login.startGmail(it, account.address)
-                            }
+                            Provider.Gmail -> login.startGmail(account.address)
                             Provider.Qq -> login.openQq(account.address, account.name)
                         }
                     },

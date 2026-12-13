@@ -63,8 +63,7 @@ class MailboxViewModel(
     private val book: AccountBook,
     private val observeMails: () -> Flow<List<Mail>>,
     private val syncAccounts: suspend (List<String>) -> InitialSyncResult,
-    private val refreshScope: suspend (List<String>, Section) -> List<MailboxSyncHint>,
-    private val watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit) -> Unit,
+    private val watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit, () -> Unit) -> Unit,
     private val pushSeen: suspend (List<String>) -> Unit,
     private val persistMails: suspend (List<Mail>) -> Unit,
     private val forgetAccounts: suspend (List<String>) -> Unit,
@@ -105,6 +104,7 @@ class MailboxViewModel(
     )
     private var observeJob: Job? = null
     private var watchJob: Job? = null
+    private var watchGeneration = 0
     /** 上一轮保活退出并关掉连接之后，下一轮才开始。 */
     private val watchLock = Mutex()
 
@@ -332,6 +332,7 @@ class MailboxViewModel(
 
     private fun restartWatch(forceRefresh: Boolean = false) {
         watchJob?.cancel()
+        val generation = ++watchGeneration
         refreshing = forceRefresh
         watchJob = viewModelScope.launch {
             try {
@@ -340,33 +341,32 @@ class MailboxViewModel(
                     val ids = scopeIds()
                     val section = session.section
                     val unchecked = ids.filter { it !in initiallySynced }
-                    val alreadyReady = if (forceRefresh) {
-                        ids.filter { it in initiallySynced }
-                    } else {
-                        emptyList()
-                    }
                     if (unchecked.isNotEmpty()) {
                         if (!online) return@withLock
                         val result = syncAccounts(unchecked)
                         showHints(result.hints)
                         initiallySynced.addAll(result.readyIds)
                     }
-                    if (alreadyReady.isNotEmpty() && foreground && online && !showingSamples) {
-                        val hints = refreshScope(alreadyReady, section)
-                        showHints(hints)
-                    }
-                    if (forceRefresh) refreshing = false
                     if (!foreground || !online || showingSamples || !currentCoroutineContext().isActive) {
                         return@withLock
                     }
                     val ready = ids.filter { it in initiallySynced }
                     if (ready.isEmpty()) return@withLock
-                    watchScope(ready, section) { hint ->
-                        viewModelScope.launch { showHints(listOf(hint)) }
-                    }
+                    watchScope(
+                        ready,
+                        section,
+                        { hint -> viewModelScope.launch { showHints(listOf(hint)) } },
+                        {
+                            if (forceRefresh) {
+                                viewModelScope.launch {
+                                    if (generation == watchGeneration) refreshing = false
+                                }
+                            }
+                        },
+                    )
                 }
             } finally {
-                if (forceRefresh) refreshing = false
+                if (forceRefresh && generation == watchGeneration) refreshing = false
             }
         }
     }
@@ -461,8 +461,7 @@ class MailboxViewModel(
             book: AccountBook,
             observeMails: () -> Flow<List<Mail>>,
             syncAccounts: suspend (List<String>) -> InitialSyncResult,
-            refreshScope: suspend (List<String>, Section) -> List<MailboxSyncHint>,
-            watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit) -> Unit,
+            watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit, () -> Unit) -> Unit,
             pushSeen: suspend (List<String>) -> Unit,
             persistMails: suspend (List<Mail>) -> Unit,
             forgetAccounts: suspend (List<String>) -> Unit,
@@ -481,7 +480,6 @@ class MailboxViewModel(
                         book,
                         observeMails,
                         syncAccounts,
-                        refreshScope,
                         watchScope,
                         pushSeen,
                         persistMails,

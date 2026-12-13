@@ -1,0 +1,42 @@
+package com.ainscel.ainsmail.data
+
+import android.content.Context
+import com.ainscel.ainsmail.data.mail.MailBodyPipeline
+import com.ainscel.ainsmail.data.mail.MailFirstSync
+import com.ainscel.ainsmail.data.mail.MailLiveSync
+import com.ainscel.ainsmail.data.mail.MailLocalStore
+import com.ainscel.ainsmail.data.prefs.DisplayPreferences
+import com.ainscel.ainsmail.model.RemoteImageStyle
+import com.ainscel.ainsmail.security.AccountBook
+import com.ainscel.ainsmail.security.SecretStore
+import kotlinx.coroutines.Dispatchers
+
+/**
+ * 进程级轻量依赖容器。
+ * 统一持有长生命周期的凭证、本地库、同步器与正文洗涤管道，
+ * 避免配置变更（折叠屏展开/旋转）重建 Activity 时与 ViewModel 实例分裂。
+ */
+class AppGraph private constructor(appContext: Context) {
+    val secrets: SecretStore = SecretStore.shared(appContext)
+    val book: AccountBook = AccountBook.shared(appContext, secrets)
+    val display: DisplayPreferences = DisplayPreferences.shared(appContext)
+    val mailStore: MailLocalStore = MailLocalStore(appContext, Dispatchers.IO)
+    val firstSync: MailFirstSync = MailFirstSync(book, mailStore, Dispatchers.IO)
+    val liveSync: MailLiveSync = MailLiveSync(book, mailStore, Dispatchers.IO)
+    val bodyPipeline: MailBodyPipeline = MailBodyPipeline(
+        book = book,
+        store = mailStore,
+        io = Dispatchers.IO,
+        autoLoadRemoteImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
+    )
+
+    companion object {
+        @Volatile
+        private var instance: AppGraph? = null
+
+        fun shared(context: Context): AppGraph =
+            instance ?: synchronized(this) {
+                instance ?: AppGraph(context.applicationContext).also { instance = it }
+            }
+    }
+}

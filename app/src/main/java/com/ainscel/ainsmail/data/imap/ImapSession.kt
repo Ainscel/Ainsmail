@@ -4,6 +4,7 @@ import android.util.Log
 import com.ainscel.ainsmail.model.Provider
 import com.ainscel.ainsmail.security.ProviderCredentials
 import com.ainscel.ainsmail.security.gmailAccessExpired
+import jakarta.mail.AuthenticationFailedException
 import jakarta.mail.Session
 import jakarta.mail.Store
 import java.io.IOException
@@ -12,6 +13,7 @@ import java.net.InetAddress
 import java.net.Socket
 import java.util.Properties
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
@@ -57,7 +59,7 @@ fun openImapStore(credentials: ProviderCredentials): ImapConnectResult {
         }
     } catch (error: Exception) {
         val message = error.message.orEmpty()
-        if (credentials is ProviderCredentials.Gmail && looksLikeAuthFailure(message)) {
+        if (credentials is ProviderCredentials.Gmail && isAuthFailure(error)) {
             ImapConnectResult.NeedsReauth
         } else {
             ImapConnectResult.Failed(error.javaClass.simpleName + ": " + message.take(120))
@@ -83,7 +85,7 @@ private fun connectWithDualStackFallback(
             return store
         } catch (error: Exception) {
             // 鉴权失败直接向上抛，不必再用默认解析重复撞一次服务器。
-            if (looksLikeAuthFailure(error.message.orEmpty())) throw error
+            if (isAuthFailure(error)) throw error
             Log.w(
                 "AinsmailSync",
                 "imap_ipv4_fallback host=${endpoint.host} ${error.javaClass.simpleName}: ${error.message}",
@@ -139,6 +141,13 @@ private class SniVerifiedSslSocketFactory(
 
     override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
 
+    override fun createSocket(): Socket = (delegate.createSocket() as SSLSocket).also { ssl ->
+        prepareSni(ssl)
+        val params = ssl.sslParameters
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        ssl.sslParameters = params
+    }
+
     override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
         val ssl = delegate.createSocket(s, expectedHost, port, autoClose) as SSLSocket
         verifyHost(ssl)
@@ -161,8 +170,15 @@ private class SniVerifiedSslSocketFactory(
         localPort: Int,
     ): Socket = (delegate.createSocket(address, port, localAddress, localPort) as SSLSocket).also(::verifyHost)
 
+    private fun prepareSni(ssl: SSLSocket) {
+        val params = ssl.sslParameters
+        params.serverNames = listOf(SNIHostName(expectedHost))
+        ssl.sslParameters = params
+    }
+
     private fun verifyHost(ssl: SSLSocket) {
         try {
+            prepareSni(ssl)
             ssl.startHandshake()
             if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(expectedHost, ssl.session)) {
                 throw SSLPeerUnverifiedException("Hostname $expectedHost not verified")
@@ -176,6 +192,9 @@ private class SniVerifiedSslSocketFactory(
 
 private const val IPV4_CONNECT_TIMEOUT_MS = 8_000
 private const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+
+internal fun isAuthFailure(error: Throwable): Boolean =
+    error is AuthenticationFailedException || looksLikeAuthFailure(error.message.orEmpty())
 
 internal fun looksLikeAuthFailure(message: String): Boolean {
     val lower = message.lowercase()
