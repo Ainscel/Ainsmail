@@ -280,6 +280,64 @@ interface MailDao {
 
     @Query(
         """
+        SELECT * FROM mail_headers
+        WHERE remoteFolder = :inboxFolder
+          AND locallyDeleted = 0
+          AND classificationState = :unclassifiedState
+          AND typeName IS NULL
+          AND bodyProcessedAt IS NOT NULL
+          AND bodyRelativePath != ''
+        ORDER BY timeMillis DESC
+        LIMIT :limit
+        """,
+    )
+    suspend fun unclassifiedInboxHeaders(
+        inboxFolder: String,
+        unclassifiedState: Int,
+        limit: Int,
+    ): List<MailHeaderEntity>
+
+    @Query(
+        """
+        UPDATE mail_headers
+        SET typeName = :typeName, tagNamesCsv = :tagNamesCsv, classificationState = :classificationState
+        WHERE id = :id
+          AND classificationState = :expectedState
+          AND typeName IS NULL
+          AND locallyDeleted = 0
+        """,
+    )
+    suspend fun updateModelClassification(
+        id: String,
+        typeName: String,
+        tagNamesCsv: String,
+        classificationState: Int,
+        expectedState: Int,
+    ): Int
+
+    @Transaction
+    suspend fun commitModelClassification(
+        id: String,
+        typeName: String,
+        tagNamesCsv: String,
+        classificationState: Int,
+        expectedState: Int,
+        tagWords: List<TagWordEntity>,
+    ): Boolean {
+        val updated = updateModelClassification(
+            id = id,
+            typeName = typeName,
+            tagNamesCsv = tagNamesCsv,
+            classificationState = classificationState,
+            expectedState = expectedState,
+        )
+        if (updated <= 0) return false
+        if (tagWords.isNotEmpty()) upsertTagWords(tagWords)
+        return true
+    }
+
+    @Query(
+        """
         UPDATE mail_headers
         SET typeName = :typeName, classificationState = :classificationState
         WHERE id IN (:ids)

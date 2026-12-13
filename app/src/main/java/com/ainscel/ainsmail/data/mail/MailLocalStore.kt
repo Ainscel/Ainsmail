@@ -2,10 +2,12 @@ package com.ainscel.ainsmail.data.mail
 
 import android.content.Context
 import android.util.Log
+import com.ainscel.ainsmail.data.classify.ClassifiableMail
 import com.ainscel.ainsmail.model.BatchTagPlan
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.ManualTagAddOutcome
+import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagPool
 import com.ainscel.ainsmail.model.TagTargetInput
@@ -13,6 +15,7 @@ import com.ainscel.ainsmail.model.TagWord
 import com.ainscel.ainsmail.model.addManualTag
 import com.ainscel.ainsmail.model.normalizeTagKey
 import com.ainscel.ainsmail.model.planBatchTagAddition
+import com.ainscel.ainsmail.model.planModelClassification
 import com.ainscel.ainsmail.model.sanitizeTagName
 import com.ainscel.ainsmail.model.starterTagWords
 import com.ainscel.ainsmail.model.sweepTagCatalog
@@ -299,6 +302,62 @@ class MailLocalStore(
 
     suspend fun findHeader(id: String): MailHeaderEntity? = withContext(io) { dao.findHeader(id) }
 
+    /** 查询已洗好 Markdown 且待自动分类的收件箱（含已归档原收件箱）邮件。 */
+    suspend fun unclassifiedInboxMails(limit: Int = 40): List<ClassifiableMail> = withContext(io) {
+        dao.unclassifiedInboxHeaders(
+            inboxFolder = RemoteFolder.Inbox.name,
+            unclassifiedState = CLASSIFICATION_NONE,
+            limit = limit,
+        ).map { it.toClassifiableMail() }
+    }
+
+    /** 按 id 查单封是否仍属于待分类收件箱邮件（供优先插队判断）；不符合范围或已定类时返回 null。 */
+    suspend fun findClassifiableMail(id: String): ClassifiableMail? = withContext(io) {
+        val row = dao.findHeader(id) ?: return@withContext null
+        if (!row.isEligibleForAutoClassification()) return@withContext null
+        row.toClassifiableMail()
+    }
+
+    suspend fun currentTagCatalog(): TagCatalog = withContext(io) {
+        loadCatalogUnlocked()
+    }
+
+    /**
+     * 原子写回模型分类结果与标签池更新：
+     * 锁内二次校验未分类状态、收件箱范围与未删除，防止并发覆盖用户手动定类或已删除邮件。
+     */
+    suspend fun commitModelClassification(
+        id: String,
+        type: MailType,
+        rawTags: List<String>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean = writes.withLock {
+        withContext(io) {
+            val row = dao.findHeader(id) ?: return@withContext false
+            if (!row.isEligibleForAutoClassification() || MailSyncGate.isDropped(row.accountId)) {
+                return@withContext false
+            }
+            dao.seedStarterTagsIfNeeded(META_TAGS_SEEDED, starterTagWords(nowMillis).map { it.toEntity() })
+            val catalog = loadCatalogUnlocked()
+            val plan = planModelClassification(
+                catalog = catalog,
+                existingTags = decodeTagNames(row.tagNamesCsv),
+                type = type,
+                rawTags = rawTags,
+                mailTimeMillis = row.timeMillis,
+                nowMillis = nowMillis,
+            )
+            dao.commitModelClassification(
+                id = id,
+                typeName = type.name,
+                tagNamesCsv = encodeTagNames(plan.finalTags),
+                classificationState = CLASSIFICATION_MODEL,
+                expectedState = CLASSIFICATION_NONE,
+                tagWords = plan.changedWords.map { it.toEntity() },
+            )
+        }
+    }
+
     suspend fun readMarkdown(id: String): String? = withContext(io) {
         val path = dao.findHeader(id)?.bodyRelativePath.orEmpty()
         if (path.isBlank()) null else bodies.readMarkdown(path)
@@ -450,6 +509,24 @@ private data class EarlyLocal(
     val archived: Boolean,
     val locallyDeleted: Boolean,
     val seenPending: Boolean,
+)
+
+private fun MailHeaderEntity.isEligibleForAutoClassification(): Boolean =
+    remoteFolder == RemoteFolder.Inbox.name &&
+        !locallyDeleted &&
+        classificationState == CLASSIFICATION_NONE &&
+        typeName == null
+
+private fun MailHeaderEntity.toClassifiableMail(): ClassifiableMail = ClassifiableMail(
+    id = id,
+    accountId = accountId,
+    fromName = fromName,
+    fromAddress = fromAddress,
+    toCsv = toCsv,
+    ccCsv = ccCsv,
+    subject = subject,
+    timeMillis = timeMillis,
+    bodyReady = bodyProcessedAt != null && bodyRelativePath.isNotBlank(),
 )
 
 private fun seenPendingFor(existing: MailHeaderEntity?, mail: Mail): Boolean = when {

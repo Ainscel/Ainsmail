@@ -42,6 +42,9 @@
     <string name="settings_account_delete_body">只清除这台设备上的登录凭证和头像。本机已同步的邮件头仍留在数据库里。</string>
     <string name="sync_needs_reauth">Gmail 授权已过期，请到设置里重新登录该账号。</string>
     <string name="sync_failed">收信暂时失败，已保留本地邮件。</string>
+    <string name="classify_halt_auth">DeepSeek 密钥无效，自动分类已暂停，请到设置里检查密钥。</string>
+    <string name="classify_halt_balance">DeepSeek 余额不足，自动分类已暂停，充值后在设置里重新保存即可恢复。</string>
+    <string name="classify_halt_model">DeepSeek 模型名不可用，自动分类已暂停，请到设置里检查模型名。</string>
     <string name="account_add_group_pending">新建聚合还没接上</string>
     <string name="list_filter">筛选</string>
     <string name="list_mark_read">一键已读</string>

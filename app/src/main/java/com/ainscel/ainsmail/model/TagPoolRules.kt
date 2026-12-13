@@ -51,6 +51,71 @@ sealed interface BatchTagPlan {
     ) : BatchTagPlan
 }
 
+data class ModelClassificationPlan(
+    val finalTags: List<String>,
+    val catalog: TagCatalog,
+    val changedWords: List<TagWord>,
+)
+
+/**
+ * 将模型返回的类型与 0～3 个标签落到词池与邮件标签列表：
+ * - 统一清洗、忽略大小写去重、最多保留 [MAIL_TAG_LIMIT] 个，并沿用词池中原写法。
+ * - 按邮件时间 [mailTimeMillis] 依次执行 [recordTagUsage]（含 24 小时去抖、陈旧复活、待定晋升）。
+ * - 仅返回新增或发生变化的 [TagWord]，避免整表重写。
+ */
+fun planModelClassification(
+    catalog: TagCatalog,
+    existingTags: List<String>,
+    type: MailType,
+    rawTags: List<String>,
+    mailTimeMillis: Long,
+    nowMillis: Long,
+): ModelClassificationPlan {
+    val previousByKey = HashMap<String, TagWord>(catalog.words.size * 2)
+    for (word in catalog.words) {
+        previousByKey[normalizeTagKey(word.name)] = word
+    }
+
+    val finalTags = ArrayList<String>(MAIL_TAG_LIMIT)
+    val seenKeys = HashSet<String>(MAIL_TAG_LIMIT * 2)
+    for (existing in existingTags) {
+        val cleaned = sanitizeTagName(existing)
+        val key = normalizeTagKey(cleaned)
+        if (key.isEmpty() || !seenKeys.add(key)) continue
+        finalTags.add(cleaned)
+        if (finalTags.size >= MAIL_TAG_LIMIT) break
+    }
+
+    var current = catalog
+    for (raw in rawTags) {
+        if (finalTags.size >= MAIL_TAG_LIMIT) break
+        val cleaned = sanitizeTagName(raw)
+        val key = normalizeTagKey(cleaned)
+        if (key.isEmpty() || !seenKeys.add(key)) continue
+        val usage = recordTagUsage(
+            catalog = current,
+            rawName = cleaned,
+            mailType = type,
+            eventTimeMillis = mailTimeMillis,
+            nowMillis = nowMillis,
+        )
+        val canonical = usage.canonicalName ?: continue
+        current = usage.catalog
+        finalTags.add(canonical)
+    }
+
+    val changedWords = ArrayList<TagWord>()
+    for (word in current.words) {
+        val key = normalizeTagKey(word.name)
+        if (previousByKey[key] != word) changedWords.add(word)
+    }
+    return ModelClassificationPlan(
+        finalTags = finalTags,
+        catalog = current,
+        changedWords = changedWords,
+    )
+}
+
 /**
  * 批量给邮件打标签的统一校验与规划（UI 归约与本地持久化共用，避免规则漂移）。
  */

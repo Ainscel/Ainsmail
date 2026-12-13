@@ -1,6 +1,8 @@
 package com.ainscel.ainsmail.data
 
 import android.content.Context
+import com.ainscel.ainsmail.data.classify.MailClassificationPipeline
+import com.ainscel.ainsmail.data.classify.createMailClassificationPipeline
 import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailFirstSync
@@ -33,6 +35,11 @@ class AppGraph private constructor(appContext: Context) {
         store = mailStore,
         io = Dispatchers.IO,
         autoLoadRemoteImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
+    )
+    val classificationPipeline: MailClassificationPipeline = createMailClassificationPipeline(
+        store = mailStore,
+        secrets = secrets,
+        io = Dispatchers.IO,
     )
 
     companion object {

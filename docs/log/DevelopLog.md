@@ -762,3 +762,15 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **弹窗状态单一事实源**：将 `addingPool` 收口进 `TagSettingsUiState`，移除 `TagSettings` 跨挂起 `onAdded` 回调，修复保存中旋转/折叠导致弹窗无法关闭的问题。
 - **语义与性能微调**：`MailLocalStore.deleteManualTagWord` 恢复幂等删除语义；`TagPoolRules.planBatchTagAddition` 提前 `AlreadyTagged` 判断并去掉重复查表；`MailboxViewModel.setSnapshotPaused(false)` 合并 `heldCatalog` 与 `heldSnapshot` 单次 `publish()`；`MailboxReducer` / `MailboxProjection` / `MailListDialogs` 预计算 `selectedTagKeys` 避免循环内重复归一化。
 - 补充回归断言；`:app:testDebugUnitTest`（143 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。
+
+
+## 2026-12-13 20:05
+
+完成 Task 4.2：DeepSeek 分类管道、提示词与队列调度。
+
+- **可替换分类器与 DeepSeek 实现**：新建 `data/classify/MailClassifier.kt`、`ClassificationPrompt.kt`、`DeepSeekClassifier.kt`。请求 `https://api.deepseek.com/chat/completions`，默认模型 `deepseek-flash`，显式关闭思考（`thinking: {"type": "disabled"}`）、启用 `response_format: {"type": "json_object"}` 与低温度 `0.1`；密钥与模型名读自 `SecretStore`，`DeepSeekConfig.toString()` 与日志均不输出密钥原文。
+- **提示词与严格响应校验**：按五类分段输出活跃/陈旧/待定池（按 `lastUsedAt` 降序并设软上限防 Token 膨胀），邮件元数据与轻量 Markdown（约 6000 字符代理项安全截断并注明 `[正文已截断]`）以 `<<<EMAIL_DATA_START>>>` / `<<<EMAIL_DATA_END>>>` 包裹并中和伪造边界防 Prompt 注入；严格校验返回必须为五类中文名之一（不静默兜底重点）及 0～3 个清洗去重标签。
+- **分类范围、幂等与原子落库**：`TagPoolRules` 新增纯函数 `planModelClassification`；`MailDao` / `MailLocalStore` 新增 `unclassifiedInboxMails`、`findClassifiableMail` 与事务写回 `commitModelClassification`，仅自动分类收件箱（含已归档原收件箱）且未删除、未分类、Markdown 已落盘的邮件，锁内二次校验 `classificationState == 0` 防并发覆盖手动定类；`SecretStore` 新增 `secretsChanged` 信号流。
+- **事件驱动分类管道 `MailClassificationPipeline`**：监听 `bodySaved` 零延迟唤醒与 `secretsChanged` 即时重载配置，空闲时零轮询挂起；默认单并发（最高 2 并发），`MailReaderViewModel.openMail` 打开未分类信自动插队优先分类（正文未洗好时保留优先位待 `bodySaved` 触发）；网络/超时/429/5xx 走全局指数退避并在恢复联网/回前台重置，401/402/模型不可用暂停队列并仅上报一次提示，引入 `configGeneration` 防止旧密钥在途错误误停新配置，连续无效输出仅暂搁单封避免拖垮队列。
+- **列表「分类中」精细化**：`MailboxViewModel` 通过窄端口 `MailClassifyPort` 订阅分类状态并纳入 `SnapshotHold` 门控；仅当已配置有效密钥、未处于鉴权/余额/模型暂停态且收件箱未分类信未被暂搁时显示安静的「分类中」；`MailboxNoticeEffect` 补齐三类暂停提示文案。
+- 新增 `ClassificationPromptTest`、`DeepSeekClassifierTest`、`MailClassificationPipelineTest`，扩充 `TagPoolRulesTest` 与 `MailboxReducerTest`；`:app:testDebugUnitTest`（159 项全过）与 `:app:compileDebugKotlin`（零警告）全部通过。下一步是 Task 5 之前的专项结构性链路检查。

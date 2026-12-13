@@ -48,6 +48,22 @@ class BodyWash(
     val stop: () -> Unit,
 )
 
+/** 后台分类管道向邮箱 ViewModel 暴露的精简状态。 */
+data class MailClassifyState(
+    val active: Boolean = false,
+    val parkedMailIds: Set<String> = emptySet(),
+)
+
+/** 后台模型分类控制口，不把 DeepSeek 或分类管道实现泄漏进 ViewModel。 */
+class MailClassifyPort(
+    val state: Flow<MailClassifyState>,
+    val attach: (CoroutineScope) -> Unit,
+    val resume: (onHalted: (ClassificationHaltKind) -> Unit) -> Unit,
+    val setOnline: (Boolean) -> Unit,
+    val pause: () -> Unit,
+    val stop: () -> Unit,
+)
+
 /** 首拉结果。失败的账号不在 [readyIds] 里，这一轮不进入保活。 */
 data class InitialSyncResult(
     val hints: List<MailboxSyncHint>,
@@ -86,6 +102,7 @@ class MailboxViewModel(
     private val store: MailboxStorePort,
     private val sync: MailboxSyncPort,
     private val bodyWash: BodyWash,
+    private val classifyPort: MailClassifyPort,
     private val display: DisplayPreferences,
     private val io: CoroutineDispatcher,
 ) : ViewModel() {
@@ -103,6 +120,8 @@ class MailboxViewModel(
     private var snapshotPaused = false
     private var heldSnapshot: List<Mail>? = null
     private var heldCatalog: TagCatalog? = null
+    private var pendingClassifyRestyle = false
+    private var classifyState = MailClassifyState()
     private var lastDbMails: List<Mail>? = null
     private var lastDbCatalog: TagCatalog? = null
     private var lastSnapshotAppliedAt = 0L
@@ -135,6 +154,19 @@ class MailboxViewModel(
 
     init {
         bodyWash.attach(viewModelScope)
+        classifyPort.attach(viewModelScope)
+        viewModelScope.launch {
+            classifyPort.state.collect { next ->
+                if (next == classifyState) return@collect
+                classifyState = next
+                if (showingSamples) return@collect
+                if (snapshotPaused) {
+                    pendingClassifyRestyle = true
+                } else {
+                    publish(session, restyleRows = true)
+                }
+            }
+        }
         viewModelScope.launch(io) {
             for (task in writeQueue) task()
         }
@@ -230,7 +262,13 @@ class MailboxViewModel(
     fun setForeground(foreground: Boolean) {
         if (this.foreground == foreground) return
         this.foreground = foreground
-        if (foreground) resumeBody() else bodyWash.pause()
+        if (foreground) {
+            resumeBody()
+            resumeClassification()
+        } else {
+            bodyWash.pause()
+            classifyPort.pause()
+        }
         restartWatch()
     }
 
@@ -238,6 +276,7 @@ class MailboxViewModel(
     fun setOnline(online: Boolean) {
         if (this.online == online) return
         this.online = online
+        classifyPort.setOnline(online)
         restartWatch()
     }
 
@@ -258,7 +297,12 @@ class MailboxViewModel(
         if (showingSamples) return
         val nextCatalog = catalogStep.apply
         val nextMails = mailStep.apply
-        if (nextCatalog == null && nextMails == null) return
+        val restyleClassify = pendingClassifyRestyle
+        pendingClassifyRestyle = false
+        if (nextCatalog == null && nextMails == null) {
+            if (restyleClassify) publish(session, restyleRows = true)
+            return
+        }
         val previous = session
         var current = session
         if (nextCatalog != null) {
@@ -270,7 +314,7 @@ class MailboxViewModel(
             current = reduce(current, MailboxIntent.ReplaceMails(merged), System.nanoTime()).session
         }
         session = current
-        if (session != previous) publish(previous)
+        if (session != previous || restyleClassify) publish(previous, restyleRows = restyleClassify)
     }
 
     /**
@@ -382,7 +426,10 @@ class MailboxViewModel(
                 }
             }
         }
-        if (foreground) resumeBody()
+        if (foreground) {
+            resumeBody()
+            resumeClassification()
+        }
         restartWatch()
     }
 
@@ -395,13 +442,25 @@ class MailboxViewModel(
         catalogJob = null
         watchJob?.cancel()
         watchJob = null
+        pendingClassifyRestyle = false
         bodyWash.stop()
+        classifyPort.stop()
     }
 
     private fun resumeBody() {
         if (showingSamples || !foreground) return
         bodyWash.resume { accountId ->
             viewModelScope.launch { showHints(listOf(MailboxSyncHint.NeedsReauth(accountId))) }
+        }
+    }
+
+    private fun resumeClassification() {
+        if (showingSamples || !foreground) return
+        classifyPort.setOnline(online)
+        classifyPort.resume { kind ->
+            viewModelScope.launch {
+                onIntent(MailboxIntent.ReportClassificationHalted(kind))
+            }
         }
     }
 
@@ -649,7 +708,18 @@ class MailboxViewModel(
             null
         }
         rowMinute = now / 60_000L
-        val projected = project(session, now, chrome.accounts, reuse, badgeStyle, weekDateStyle)
+        val showClassifyingEnabled = showingSamples || classifyState.active
+        val parkedClassifyingIds = if (showingSamples) emptySet() else classifyState.parkedMailIds
+        val projected = project(
+            session = session,
+            now = now,
+            previousAccounts = chrome.accounts,
+            reuse = reuse,
+            badgeStyle = badgeStyle,
+            weekDate = weekDateStyle,
+            showClassifyingEnabled = showClassifyingEnabled,
+            parkedClassifyingIds = parkedClassifyingIds,
+        )
         if (projected.chrome != chrome) chrome = projected.chrome
         if (projected.list != list) list = projected.list
         val nextPlace = MailboxPlace(session.scope, session.section)
@@ -676,6 +746,7 @@ class MailboxViewModel(
             store: MailboxStorePort,
             sync: MailboxSyncPort,
             bodyWash: BodyWash,
+            classifyPort: MailClassifyPort,
             display: DisplayPreferences,
             io: CoroutineDispatcher,
         ): ViewModelProvider.Factory {
@@ -690,6 +761,7 @@ class MailboxViewModel(
                         store,
                         sync,
                         bodyWash,
+                        classifyPort,
                         display,
                         io,
                     ) as T

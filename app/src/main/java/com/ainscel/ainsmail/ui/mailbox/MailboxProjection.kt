@@ -59,6 +59,8 @@ fun project(
     badgeStyle: AccountBadgeStyle = AccountBadgeStyle.EveryRow,
     weekDate: WeekDateStyle = WeekDateStyle.Date,
     zone: ZoneId = ZoneId.systemDefault(),
+    showClassifyingEnabled: Boolean = true,
+    parkedClassifyingIds: Set<String> = emptySet(),
 ): MailboxProjection {
     val sectionMailIds: Set<String>
     val entries: List<MailListEntry>
@@ -68,7 +70,15 @@ fun project(
         entries = reuse.entries
         groups = reuse.tagGroups
     } else {
-        val built = scanRows(session, now, badgeStyle, weekDate, zone)
+        val built = scanRows(
+            session = session,
+            now = now,
+            badgeStyle = badgeStyle,
+            weekDate = weekDate,
+            zone = zone,
+            showClassifyingEnabled = showClassifyingEnabled,
+            parkedClassifyingIds = parkedClassifyingIds,
+        )
         sectionMailIds = built.sectionMailIds
         entries = built.entries
         groups = tagGroups(session)
@@ -106,6 +116,8 @@ private fun scanRows(
     badgeStyle: AccountBadgeStyle,
     weekDate: WeekDateStyle,
     zone: ZoneId,
+    showClassifyingEnabled: Boolean,
+    parkedClassifyingIds: Set<String>,
 ): ScannedRows {
     val showAccount = session.scope is MailboxScope.All
     val sectionMailIds = HashSet<String>()
@@ -135,7 +147,21 @@ private fun scanRows(
             AccountBadgeStyle.SameSender ->
                 mail.accountId != previousAccountId || mail.fromName != previousFromName
         }
-        entries.add(MailListEntry.Row(toRow(session, mail, now, zone, weekDate, showBadge, accountsById)))
+        entries.add(
+            MailListEntry.Row(
+                toRow(
+                    session = session,
+                    mail = mail,
+                    now = now,
+                    zone = zone,
+                    weekDate = weekDate,
+                    showAccountBadge = showBadge,
+                    accountsById = accountsById,
+                    showClassifyingEnabled = showClassifyingEnabled,
+                    parkedClassifyingIds = parkedClassifyingIds,
+                ),
+            ),
+        )
         previousAccountId = mail.accountId
         previousFromName = mail.fromName
     }
@@ -194,6 +220,8 @@ private fun toRow(
     weekDate: WeekDateStyle,
     showAccountBadge: Boolean,
     accountsById: Map<String, Account>,
+    showClassifyingEnabled: Boolean,
+    parkedClassifyingIds: Set<String>,
 ): MailRowUi {
     val account = accountsById[mail.accountId]
     return MailRowUi(
@@ -212,9 +240,11 @@ private fun toRow(
         tags = mail.tagNames.asReversed().map { name ->
             TagChipUi(name, session.catalog.poolOf(name) ?: TagPool.Pending)
         },
-        showClassifying = session.section == Section.Inbox &&
+        showClassifying = showClassifyingEnabled &&
+            session.section == Section.Inbox &&
             session.typeFilter == null &&
-            mail.type == null,
+            mail.type == null &&
+            mail.id !in parkedClassifyingIds,
     )
 }
 

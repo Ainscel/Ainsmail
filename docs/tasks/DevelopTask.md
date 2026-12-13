@@ -148,11 +148,11 @@
 
 验收：设置页填写 DeepSeek 密钥后，后台自动对收件箱（含已归档的原收件箱）已洗好 Markdown 的未分类信进行分类与打标，结果就地写回列表且不卡顿滑动、不重复请求，断网或密钥失效时优雅退避或暂停。
 
-- [ ] 可替换的 `MailClassifier` 接口与 `DeepSeekClassifier` 实现：请求 `https://api.deepseek.com/chat/completions`，默认模型 `deepseek-flash`，请求体显式关闭思考（`thinking: {"type": "disabled"}`）、启用 JSON 输出（`response_format: {"type": "json_object"}`）与低温度；密钥和模型名读自 `SecretStore`，不写日志
-- [ ] 提示词按五类分段列出活跃、陈旧、待定池（陈旧/待定按最近使用设软上限控 Token），要求先判类、再优先本类池、再跨类复用原词、最后新增；正文约 6000 字截断并注明，用清晰分隔边界包裹防 Prompt 注入；严格校验返回五类之一与 0～3 个标签
-- [ ] 分类范围与幂等：仅自动分类收件箱及已归档的原收件箱邮件，跳过草稿、已发送、已删除（含本机已删除）及已分类/已手动定类的邮件；每封信最多成功请求一次
-- [ ] 后台分类管道 `MailClassificationPipeline`：监听正文落盘事件（`bodySaved`）零延迟唤醒，空闲时零轮询挂起，默认单并发（最多 2），当前打开的信可插队；网络/超时/5xx 指数退避重试，401/402 等鉴权/余额错误暂停队列并给出一次提示不空转；结果原子写回 `mail_headers` 与 `tag_words`，依赖 `SnapshotHold` 不打断滚动
-- [ ] 列表「分类中」精细化：仅在已配置有效密钥、未处于鉴权/余额暂停态且收件箱未分类信仍在等待/处理中时显示安静的「分类中」
+- [x] 可替换的 `MailClassifier` 接口与 `DeepSeekClassifier` 实现：请求 `https://api.deepseek.com/chat/completions`，默认模型 `deepseek-flash`，请求体显式关闭思考（`thinking: {"type": "disabled"}`）、启用 JSON 输出（`response_format: {"type": "json_object"}`）与低温度；密钥和模型名读自 `SecretStore`，不写日志
+- [x] 提示词按五类分段列出活跃、陈旧、待定池（陈旧/待定按最近使用设软上限控 Token），要求先判类、再优先本类池、再跨类复用原词、最后新增；正文约 6000 字截断并注明，用清晰分隔边界包裹防 Prompt 注入；严格校验返回五类之一与 0～3 个标签
+- [x] 分类范围与幂等：仅自动分类收件箱及已归档的原收件箱邮件，跳过草稿、已发送、已删除（含本机已删除）及已分类/已手动定类的邮件；每封信最多成功请求一次
+- [x] 后台分类管道 `MailClassificationPipeline`：监听正文落盘事件（`bodySaved`）零延迟唤醒，空闲时零轮询挂起，默认单并发（最多 2），当前打开的信可插队；网络/超时/5xx 指数退避重试，401/402 等鉴权/余额错误暂停队列并给出一次提示不空转；结果原子写回 `mail_headers` 与 `tag_words`，依赖 `SnapshotHold` 不打断滚动
+- [x] 列表「分类中」精细化：仅在已配置有效密钥、未处于鉴权/余额暂停态且收件箱未分类信仍在等待/处理中时显示安静的「分类中」
 
 ## 专项：结构性链路检查（Task 5 之前）
 

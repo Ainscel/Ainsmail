@@ -285,4 +285,34 @@ class TagPoolRulesTest {
         assertEquals("AI", existingReady.canonicalName)
         assertEquals(TagPool.Active, existingReady.updatedWord?.pool)
     }
+
+    @Test
+    fun modelClassificationPlanReusesCanonicalCasingResurrectsStaleAndTracksChangedWordsOnly() {
+        val catalog = TagCatalog(
+            listOf(
+                TagWord("AI", MailType.Important, TagPool.Stale, lastUsedAt = day(0)),
+                TagWord("同事", MailType.Important, TagPool.Active, lastUsedAt = day(5)),
+            ),
+        )
+        val plan = planModelClassification(
+            catalog = catalog,
+            existingTags = emptyList(),
+            type = MailType.Promo,
+            rawTags = listOf(" ai ", "AI", "新品", "特惠", "超出第四个"),
+            mailTimeMillis = day(20),
+            nowMillis = day(21),
+        )
+        assertEquals(listOf("AI", "新品", "特惠"), plan.finalTags)
+        // AI 跨类型复活并沿用原大小写和原类型 Important；新品与特惠进入 Promo 待定池。
+        val ai = plan.catalog.find("AI")!!
+        assertEquals(TagPool.Active, ai.pool)
+        assertEquals(MailType.Important, ai.type)
+        assertEquals(day(21), ai.lastUsedAt)
+        assertEquals(TagPool.Pending, plan.catalog.find("新品")?.pool)
+        assertEquals(MailType.Promo, plan.catalog.find("新品")?.type)
+        assertEquals(day(20), plan.catalog.find("新品")?.lastUsedAt)
+        assertNull(plan.catalog.find("超出第四个"))
+        // 未改动的「同事」不进入 changedWords。
+        assertEquals(setOf("AI", "新品", "特惠"), plan.changedWords.map { it.name }.toSet())
+    }
 }

@@ -466,6 +466,38 @@ class MailboxReducerTest {
         assertTrue(toggledOff.selectedTags.isEmpty())
         assertEquals(setOf("a", "b"), toggledOff.visibleMails().ids())
     }
+
+    @Test
+    fun showClassifyingRespectsConfiguredStatusParkedIdsAndHaltedNotice() {
+        val session = session(
+            mail("u1", type = null),
+            mail("u2", type = null),
+            mail("typed", type = MailType.Important),
+        )
+        val unconfigured = project(session, now = 0L, showClassifyingEnabled = false)
+        assertTrue(unconfigured.list.entries.mailRows().none { it.showClassifying })
+
+        val active = project(
+            session = session,
+            now = 0L,
+            showClassifyingEnabled = true,
+            parkedClassifyingIds = setOf("u2"),
+        )
+        val rows = active.list.entries.mailRows().associateBy { it.id }
+        assertTrue(rows.getValue("u1").showClassifying)
+        assertFalse(rows.getValue("u2").showClassifying)
+        assertFalse(rows.getValue("typed").showClassifying)
+
+        val halted = reduce(
+            session,
+            MailboxIntent.ReportClassificationHalted(ClassificationHaltKind.InsufficientBalance),
+            noticeId = 99L,
+        ).session
+        assertEquals(
+            Notice.ClassificationHalted(99L, ClassificationHaltKind.InsufficientBalance),
+            halted.notice,
+        )
+    }
 }
 
 private fun MailboxSession.selecting(vararg ids: String): MailboxSession =

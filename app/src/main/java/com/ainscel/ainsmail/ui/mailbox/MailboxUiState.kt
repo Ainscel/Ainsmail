@@ -143,6 +143,7 @@ sealed interface MailboxIntent {
     data class ReportNeedsReauth(val accountId: String) : MailboxIntent
     data class ClearReauth(val accountId: String) : MailboxIntent
     data object ReportSyncFailed : MailboxIntent
+    data class ReportClassificationHalted(val kind: ClassificationHaltKind) : MailboxIntent
 }
 
 enum class AddTagResult {

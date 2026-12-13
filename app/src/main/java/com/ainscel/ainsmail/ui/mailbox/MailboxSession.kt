@@ -20,6 +20,12 @@ data class UndoRecord(
     val placements: Map<String, MailPlacement>,
 )
 
+enum class ClassificationHaltKind {
+    AuthInvalid,
+    InsufficientBalance,
+    BadModel,
+}
+
 sealed interface Notice {
     val id: Long
 
@@ -27,6 +33,10 @@ sealed interface Notice {
     data class Archived(override val id: Long) : Notice
     data class NeedsReauth(override val id: Long, val accountId: String) : Notice
     data class SyncFailed(override val id: Long) : Notice
+    data class ClassificationHalted(
+        override val id: Long,
+        val kind: ClassificationHaltKind,
+    ) : Notice
 
     val canUndo: Boolean
         get() = this is Deleted || this is Archived

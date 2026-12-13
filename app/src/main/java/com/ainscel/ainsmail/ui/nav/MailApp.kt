@@ -36,6 +36,7 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.data.AppGraph
 import com.ainscel.ainsmail.data.SampleAccounts
+import com.ainscel.ainsmail.data.classify.HaltReason
 import com.ainscel.ainsmail.data.mail.FirstSyncOutcome
 import com.ainscel.ainsmail.data.mail.MailFirstSync
 import com.ainscel.ainsmail.data.mail.MailLocalStore
@@ -51,7 +52,10 @@ import com.ainscel.ainsmail.ui.detail.MailReaderViewModel
 import com.ainscel.ainsmail.ui.detail.MailWebHost
 import com.ainscel.ainsmail.ui.detail.ReaderBodyPort
 import com.ainscel.ainsmail.ui.mailbox.BodyWash
+import com.ainscel.ainsmail.ui.mailbox.ClassificationHaltKind
 import com.ainscel.ainsmail.ui.mailbox.InitialSyncResult
+import com.ainscel.ainsmail.ui.mailbox.MailClassifyPort
+import com.ainscel.ainsmail.ui.mailbox.MailClassifyState
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
 import com.ainscel.ainsmail.ui.mailbox.MailboxStorePort
 import com.ainscel.ainsmail.ui.mailbox.MailboxSyncHint
@@ -63,6 +67,7 @@ import com.ainscel.ainsmail.ui.shell.OverlayController
 import com.ainscel.ainsmail.ui.shell.isWideWindow
 import com.ainscel.ainsmail.ui.shell.rememberSplitFraction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.map
 
 @Composable
 fun MailApp(
@@ -79,12 +84,32 @@ fun MailApp(
     val firstSync = graph.firstSync
     val liveSync = graph.liveSync
     val pipeline = graph.bodyPipeline
+    val classifyPipeline = graph.classificationPipeline
     val bodyWash = remember(pipeline) {
         BodyWash(
             attach = pipeline::attach,
             resume = pipeline::resume,
             pause = pipeline::pause,
             stop = pipeline::stop,
+        )
+    }
+    val classifyPort = remember(classifyPipeline) {
+        MailClassifyPort(
+            state = classifyPipeline.state.map { snapshot ->
+                MailClassifyState(
+                    active = snapshot.showClassifyingEnabled,
+                    parkedMailIds = snapshot.parkedMailIds,
+                )
+            },
+            attach = classifyPipeline::attach,
+            resume = { onHalted ->
+                classifyPipeline.resume { reason ->
+                    reason.toKind()?.let(onHalted)
+                }
+            },
+            setOnline = classifyPipeline::setOnline,
+            pause = classifyPipeline::pause,
+            stop = classifyPipeline::stop,
         )
     }
     val tagPort = remember(mailStore) {
@@ -95,7 +120,7 @@ fun MailApp(
             deleteWord = mailStore::deleteManualTagWord,
         )
     }
-    val mailboxFactory = remember(graph, bodyWash) {
+    val mailboxFactory = remember(graph, bodyWash, classifyPort) {
         val storePort = MailboxStorePort(
             observeMails = mailStore::observeMails,
             observeCatalog = mailStore::observeTagCatalog,
@@ -126,6 +151,7 @@ fun MailApp(
             store = storePort,
             sync = syncPort,
             bodyWash = bodyWash,
+            classifyPort = classifyPort,
             display = display,
             io = Dispatchers.IO,
         )
@@ -143,6 +169,7 @@ fun MailApp(
                 findMail = mailbox::findMail,
                 reauthAccountIds = { mailbox.reauthAccountIds },
                 autoLoadImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
+                prioritizeClassification = classifyPipeline::prioritize,
             ),
             initialWebCreated = webHost.isCreated,
         )
@@ -341,4 +368,11 @@ private fun FirstSyncOutcome.toHint(): MailboxSyncHint? = when (this) {
     FirstSyncOutcome.Ok -> null
     is FirstSyncOutcome.NeedsReauth -> MailboxSyncHint.NeedsReauth(accountId)
     is FirstSyncOutcome.Failed -> MailboxSyncHint.Failed(accountId)
+}
+
+private fun HaltReason.toKind(): ClassificationHaltKind? = when (this) {
+    HaltReason.MissingApiKey -> null
+    HaltReason.AuthInvalid -> ClassificationHaltKind.AuthInvalid
+    HaltReason.InsufficientBalance -> ClassificationHaltKind.InsufficientBalance
+    HaltReason.BadModel -> ClassificationHaltKind.BadModel
 }

@@ -32,6 +32,7 @@ class ReaderBodyPort(
     val findMail: (String) -> Mail?,
     val reauthAccountIds: () -> Set<String>,
     val autoLoadImages: () -> Boolean = { false },
+    val prioritizeClassification: (String) -> Unit = {},
 )
 
 /**
@@ -90,7 +91,11 @@ class MailReaderViewModel(
             return
         }
         // 正文已落盘且 WebView 已就绪时直接进入纯底色加载态，避免闪一下「正在整理这封邮件」。
-        val readyOnDisk = port.findMail(id)?.bodyReady == true
+        val mail = port.findMail(id)
+        if (mail?.type == null) {
+            port.prioritizeClassification(id)
+        }
+        val readyOnDisk = mail?.bodyReady == true
         bodyPhase = if (policy.webCreated && readyOnDisk) BodyPhase.LoadingLocal else BodyPhase.Waiting
         markdownText = null
         publish()
