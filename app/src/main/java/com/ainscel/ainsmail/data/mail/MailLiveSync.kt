@@ -3,17 +3,16 @@ package com.ainscel.ainsmail.data.mail
 import android.util.Log
 import com.ainscel.ainsmail.data.imap.FetchedHeaders
 import com.ainscel.ainsmail.data.imap.ImapConnectResult
+import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.imap.fetchHeadersAfterUid
 import com.ainscel.ainsmail.data.imap.fetchHeadersSince
 import com.ainscel.ainsmail.data.imap.markSeen
-import com.ainscel.ainsmail.data.imap.openImapStore
 import com.ainscel.ainsmail.data.imap.readHeadersAfterUid
 import com.ainscel.ainsmail.data.imap.resolveRemoteFolders
 import com.ainscel.ainsmail.data.imap.storeSeen
 import com.ainscel.ainsmail.data.imap.storeSupportsIdle
 import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.Section
-import com.ainscel.ainsmail.security.AccountBook
 import jakarta.mail.Folder
 import jakarta.mail.Store
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,7 +36,7 @@ import org.eclipse.angus.mail.imap.IMAPFolder
  * 归档只留在本机，这里不移动服务器上的信。
  */
 class MailLiveSync(
-    private val book: AccountBook,
+    private val connector: ImapConnector,
     private val store: MailLocalStore,
     private val io: CoroutineDispatcher,
 ) {
@@ -431,9 +430,7 @@ class MailLiveSync(
         accountId: String,
         block: suspend (Store) -> FirstSyncOutcome,
     ): FirstSyncOutcome {
-        val credentials = book.credentialsFor(accountId)
-            ?: return FirstSyncOutcome.Failed(accountId, "missing_credentials")
-        return when (val connected = openImapStore(credentials)) {
+        return when (val connected = connector.open(accountId)) {
             is ImapConnectResult.NeedsReauth -> FirstSyncOutcome.NeedsReauth(accountId)
             is ImapConnectResult.Failed -> {
                 Log.w(TAG, "imap_connect account=$accountId reason=${connected.reason}")
@@ -457,12 +454,10 @@ class MailLiveSync(
         }
     }
 
-    private fun ensureStore(existing: Store?, accountId: String): StoreLink {
+    private suspend fun ensureStore(existing: Store?, accountId: String): StoreLink {
         if (existing != null && existing.isConnected) return StoreLink.Open(existing)
         closeStore(accountId, existing)
-        val credentials = book.credentialsFor(accountId)
-            ?: return StoreLink.Halt(FirstSyncOutcome.Failed(accountId, "missing_credentials"))
-        return when (val connected = openImapStore(credentials)) {
+        return when (val connected = connector.open(accountId)) {
             is ImapConnectResult.NeedsReauth -> StoreLink.Halt(FirstSyncOutcome.NeedsReauth(accountId))
             is ImapConnectResult.Failed -> {
                 Log.w(TAG, "imap_connect account=$accountId reason=${connected.reason}")

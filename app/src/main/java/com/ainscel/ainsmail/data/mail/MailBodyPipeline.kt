@@ -2,9 +2,9 @@ package com.ainscel.ainsmail.data.mail
 
 import android.util.Log
 import com.ainscel.ainsmail.data.imap.ImapConnectResult
+import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.imap.TextBodyFetch
 import com.ainscel.ainsmail.data.imap.fetchTextBody
-import com.ainscel.ainsmail.data.imap.openImapStore
 import com.ainscel.ainsmail.security.AccountBook
 import jakarta.mail.Store
 import kotlinx.coroutines.CancellationException
@@ -35,6 +35,7 @@ sealed interface BodyAttempt {
  */
 class MailBodyPipeline(
     private val book: AccountBook,
+    private val connector: ImapConnector,
     private val store: MailLocalStore,
     private val io: CoroutineDispatcher,
     private val autoLoadRemoteImages: () -> Boolean = { false },
@@ -226,12 +227,11 @@ class MailBodyPipeline(
         }
     }
 
-    private fun connection(accountId: String): Link {
+    private suspend fun connection(accountId: String): Link {
         val current = imap
         if (openAccount == accountId && current != null && current.isConnected) return Link.Open(current)
         closeConnection()
-        val credentials = book.credentialsFor(accountId) ?: return Link.Failed
-        return when (val connected = openImapStore(credentials)) {
+        return when (val connected = connector.open(accountId)) {
             is ImapConnectResult.Ok -> {
                 openAccount = accountId
                 imap = connected.store

@@ -1,6 +1,7 @@
 package com.ainscel.ainsmail.data
 
 import android.content.Context
+import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailFirstSync
 import com.ainscel.ainsmail.data.mail.MailLiveSync
@@ -8,6 +9,7 @@ import com.ainscel.ainsmail.data.mail.MailLocalStore
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.RemoteImageStyle
 import com.ainscel.ainsmail.security.AccountBook
+import com.ainscel.ainsmail.security.GmailTokenRefresher
 import com.ainscel.ainsmail.security.SecretStore
 import kotlinx.coroutines.Dispatchers
 
@@ -21,10 +23,13 @@ class AppGraph private constructor(appContext: Context) {
     val book: AccountBook = AccountBook.shared(appContext, secrets)
     val display: DisplayPreferences = DisplayPreferences.shared(appContext)
     val mailStore: MailLocalStore = MailLocalStore(appContext, Dispatchers.IO)
-    val firstSync: MailFirstSync = MailFirstSync(book, mailStore, Dispatchers.IO)
-    val liveSync: MailLiveSync = MailLiveSync(book, mailStore, Dispatchers.IO)
+    private val gmailRefresher: GmailTokenRefresher = GmailTokenRefresher(appContext, book)
+    private val imapConnector: ImapConnector = ImapConnector(book, gmailRefresher)
+    val firstSync: MailFirstSync = MailFirstSync(book, imapConnector, mailStore, Dispatchers.IO)
+    val liveSync: MailLiveSync = MailLiveSync(imapConnector, mailStore, Dispatchers.IO)
     val bodyPipeline: MailBodyPipeline = MailBodyPipeline(
         book = book,
+        connector = imapConnector,
         store = mailStore,
         io = Dispatchers.IO,
         autoLoadRemoteImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },

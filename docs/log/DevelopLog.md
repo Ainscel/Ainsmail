@@ -676,3 +676,13 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **阅读器状态机与单 WebView 宿主**：`ReaderWebPolicy` 新增 `expectHtmlOnOpen` 与 `activeLoadAllowsImages` / `onLoadCancelled`，修复 Markdown → HTML 淡出交接失效闪白屏、自动加载图片并发吞重载及取消泄漏 token；`MailWebHost` / `MailDetailPane` 修复宽屏同标题切信 `onGloballyPositioned` 不重触发导致的白屏死锁、旧 `scrollY` 顶飞新标题、长按选词拖动误滚底层正文、分栏停稳标题高度重适配与 `FadingMarkdownCover` 滚动位跳顶；`ReaderLifecycleEffect` 去掉后台释放对 Compose 重组的依赖，后台超时与后台 `onTrimMemory` 直接在主线程释放 WebView。
 - **并发安全、单连接刷新与依赖收口**：`MailBodyPipeline.resume` 改由 IO 协程单线程清空退避集合；`SniVerifiedSslSocketFactory` 全重载强制设置 `SNIHostName` 并将 `AuthenticationFailedException` 纳入鉴权失败判定；`MailLiveSync.watch` 支持首轮拉取完成回调，移除冗余 `refreshScope`，手动刷新单条连接直入 IDLE；`AccountLoginViewModel` 入口同步防重入且不再跨挂起持有 `Activity`；新增 `AppGraph.shared` 统一持有长生命周期依赖，避免配置变更后与 ViewModel 实例分裂。
 - 补全 `ReaderWebPolicyTest`、`MailHtmlWrapperTest`、`BodyCleanTest` 回归用例；`:app:testDebugUnitTest`（115 项）与 `:app:compileDebugKotlin` 全部通过。
+
+
+## 2026-12-13 17:15
+
+补齐 Gmail Play 静默续期机制，统一收口所有 IMAP 建连路径，消除访问令牌每 55 分钟过期即提示重新登录的问题。
+
+- **Play 静默授权封装**：在 `GoogleAndroidLogin.kt` 新增 `GmailSilentRefresh` 与 `authorizeGmailSilently(context, email)`，复用 `gmailAuthorizationRequest` 并支持传入 `ApplicationContext`（兼顾前台与后台同步）；严格区分需用户交互（`hasResolution` / 缺少 Gmail 范围 / 鉴权类 `ApiException` → `NeedsInteraction`）与网络/超时等临时故障（`TransientFailure`，不误报登录失效）。
+- **并发防重入与写回**：新建 `GmailTokenRefresher.kt`，按 `accountId` 加锁并在锁内二次校验最新凭证，合并并发续期请求后写回 `AccountBook.updateGmailAccess`；若服务器拒签后 Play 仍返回同一旧令牌则直接上报需重登，避免死循环。
+- **统一 IMAP 连接入口**：新建 `ImapConnector.kt`，统一处理本地过期先续期、未过期被服务器拒签后强制续期重连一次；通过 `AppGraph` 注入 `MailFirstSync`、`MailLiveSync`（含 `InboxSyncWorker` 后台定时拉取）与 `MailBodyPipeline`，消除多处重复的取凭证与建连样板代码。
+- 新增 `GmailTokenRefresherTest`（6 项）与 `ImapConnectorTest`（5 项）；`:app:testDebugUnitTest`（126 项）与 `:app:compileDebugKotlin` 全部通过。

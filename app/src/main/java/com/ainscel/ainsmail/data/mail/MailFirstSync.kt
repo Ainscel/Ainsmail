@@ -3,8 +3,8 @@ package com.ainscel.ainsmail.data.mail
 import android.util.Log
 import com.ainscel.ainsmail.data.imap.FetchedHeaders
 import com.ainscel.ainsmail.data.imap.ImapConnectResult
+import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.imap.fetchHeadersSince
-import com.ainscel.ainsmail.data.imap.openImapStore
 import com.ainscel.ainsmail.data.imap.resolveRemoteFolders
 import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.security.AccountBook
@@ -41,6 +41,7 @@ private enum class SyncWindow {
  */
 class MailFirstSync(
     private val book: AccountBook,
+    private val connector: ImapConnector,
     private val store: MailLocalStore,
     private val io: CoroutineDispatcher,
 ) {
@@ -208,7 +209,7 @@ class MailFirstSync(
         credentials: ProviderCredentials,
         block: suspend (Store) -> FirstSyncOutcome,
     ): FirstSyncOutcome {
-        return when (val connected = openImapStore(credentials)) {
+        return when (val connected = connector.open(accountId)) {
             is ImapConnectResult.NeedsReauth -> {
                 Log.w(TAG, "imap_reauth account=$accountId provider=${credentials.providerTag()}")
                 FirstSyncOutcome.NeedsReauth(accountId)
