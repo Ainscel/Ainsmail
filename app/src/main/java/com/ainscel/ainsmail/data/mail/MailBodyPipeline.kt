@@ -37,6 +37,7 @@ class MailBodyPipeline(
     private val book: AccountBook,
     private val store: MailLocalStore,
     private val io: CoroutineDispatcher,
+    private val autoLoadRemoteImages: () -> Boolean = { false },
 ) {
     private val queueLock = Mutex()
     private val priority = ArrayDeque<WashTask>()
@@ -101,7 +102,7 @@ class MailBodyPipeline(
      * 调用方取消时不再占用名额，进行中的那一封仍会写完。
      */
     suspend fun prioritizeAndAwait(id: String): BodyAttempt =
-        enqueue(WashTask(id, force = false, loadRemoteImages = false))
+        enqueue(WashTask(id, force = false, loadRemoteImages = autoLoadRemoteImages()))
 
     /** 再拉一次正文，并按打开图片的参数覆盖已经写好的文件。失败时原文件还在。 */
     suspend fun reloadImages(id: String): BodyAttempt =
@@ -156,8 +157,9 @@ class MailBodyPipeline(
         }
         if (preferred != null) return preferred
         val now = System.currentTimeMillis()
+        val loadImages = autoLoadRemoteImages()
         for (id in store.unprocessedIds()) {
-            if (ready(id, now)) return WashTask(id, force = false, loadRemoteImages = false)
+            if (ready(id, now)) return WashTask(id, force = false, loadRemoteImages = loadImages)
         }
         return null
     }

@@ -2,6 +2,7 @@ package com.ainscel.ainsmail.ui.nav
 
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -16,6 +17,8 @@ import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.SecretStore
 import com.ainscel.ainsmail.ui.detail.ComposePlaceholder
 import com.ainscel.ainsmail.ui.detail.MailDetailPane
+import com.ainscel.ainsmail.ui.detail.MailReaderViewModel
+import com.ainscel.ainsmail.ui.detail.MailWebHost
 import com.ainscel.ainsmail.ui.list.MailListActions
 import com.ainscel.ainsmail.ui.list.MailListPane
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
@@ -30,6 +33,8 @@ import kotlinx.coroutines.CoroutineScope
 @Composable
 internal fun MailNavHost(
     mailbox: MailboxViewModel,
+    reader: MailReaderViewModel,
+    webHost: MailWebHost,
     book: AccountBook,
     secrets: SecretStore,
     display: DisplayPreferences,
@@ -81,16 +86,35 @@ internal fun MailNavHost(
                 metadata = TwoPaneStrategy.secondaryPane(),
             ) { route ->
                 PageSurface {
-                    LaunchedEffect(route.mailId) { mailbox.onMailOpened(route.mailId) }
+                    val detail = mailbox.detail(route.mailId)
+                    LaunchedEffect(route.mailId, detail?.isSample) {
+                        if (detail != null) {
+                            reader.openMail(
+                                id = route.mailId,
+                                sample = detail.isSample,
+                                sampleBody = detail.sampleBody,
+                            )
+                        }
+                    }
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            reader.closeMail()
+                            webHost.clearDocument()
+                        }
+                    }
                     MailDetailPane(
                         mailId = route.mailId,
-                        detail = mailbox.detail(route.mailId),
-                        onOriginalLayout = { onUnavailable(UnavailableKind.OriginalLayout) },
+                        detail = detail,
+                        reader = reader.uiState,
+                        webHost = webHost,
+                        onOriginalLayout = reader::requestOriginalLayout,
+                        onLoadImages = reader::requestLoadImages,
                         onEdit = { onUnavailable(UnavailableKind.Edit) },
                         onDelete = {
                             mailbox.perform(MailboxIntent.DeleteMail(route.mailId))
                             backStack.removeAll { it is MailDetailRoute }
                         },
+                        onSettledWidthChanged = reader::onSettledWidthChanged,
                     )
                 }
             }
@@ -119,7 +143,11 @@ internal fun MailNavHost(
                         accounts = mailbox.savedAccounts,
                         reauthAccountIds = mailbox.reauthAccountIds,
                         onRelogin = onRelogin,
-                        onClearMailCache = mailbox::clearMailCache,
+                        onClearMailCache = {
+                            mailbox.clearMailCache()
+                            webHost.clearDocument()
+                            reader.onCacheCleared()
+                        },
                         onBack = { backStack.removeLastOrNull() },
                     )
                 }

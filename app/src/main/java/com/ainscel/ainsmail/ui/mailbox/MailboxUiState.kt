@@ -101,20 +101,14 @@ data class AccountUi(
     val avatarFile: String? = null,
 )
 
-/** 详情这一帧怎么显示正文。等待时列表不受影响。 */
-@Immutable
-sealed interface DetailReading {
-    data object Waiting : DetailReading
-    data object Failed : DetailReading
-    data class Markdown(val text: String) : DetailReading
-}
-
+/** 详情页信头结构信息。正文加载与 WebView 交接由阅读器独立管理。 */
 @Immutable
 data class MailDetailUi(
     val subject: String,
     val fromName: String,
     val metaLine: String,
-    val reading: DetailReading,
+    val isSample: Boolean = false,
+    val sampleBody: String? = null,
 )
 
 sealed interface MailboxIntent {

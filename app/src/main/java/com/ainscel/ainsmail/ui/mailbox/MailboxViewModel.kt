@@ -5,19 +5,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.ainscel.ainsmail.data.mail.BodyAttempt
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.model.AccountBadgeStyle
-import com.ainscel.ainsmail.model.WeekDateStyle
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.WeekDateStyle
 import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.AccountDirectory
 import kotlinx.coroutines.CancellationException
@@ -25,13 +23,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -42,15 +37,12 @@ sealed interface MailboxSyncHint {
     data class Failed(override val accountId: String) : MailboxSyncHint
 }
 
-/** 正文清洗由组合根接上。本类不引用数据库和 IMAP。 */
+/** 后台正文洗涤控制口。正文读取与展示由独立的阅读器管理。 */
 class BodyWash(
     val attach: (CoroutineScope) -> Unit,
     val resume: (onNeedsReauth: (String) -> Unit) -> Unit,
     val pause: () -> Unit,
     val stop: () -> Unit,
-    val prioritize: suspend (String) -> BodyAttempt,
-    val readMarkdown: suspend (String) -> String?,
-    val invalidateBody: suspend (String) -> Unit,
 )
 
 /** 首拉结果。失败的账号不在 [readyIds] 里，这一轮不进入保活。 */
@@ -71,6 +63,7 @@ class MailboxViewModel(
     private val book: AccountBook,
     private val observeMails: () -> Flow<List<Mail>>,
     private val syncAccounts: suspend (List<String>) -> InitialSyncResult,
+    private val refreshScope: suspend (List<String>, Section) -> List<MailboxSyncHint>,
     private val watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit) -> Unit,
     private val pushSeen: suspend (List<String>) -> Unit,
     private val persistMails: suspend (List<Mail>) -> Unit,
@@ -112,9 +105,6 @@ class MailboxViewModel(
     )
     private var observeJob: Job? = null
     private var watchJob: Job? = null
-    private var openJob: Job? = null
-    private var openedId by mutableStateOf<String?>(null)
-    private var openedReading by mutableStateOf<DetailReading>(DetailReading.Waiting)
     /** 上一轮保活退出并关掉连接之后，下一轮才开始。 */
     private val watchLock = Mutex()
 
@@ -159,6 +149,10 @@ class MailboxViewModel(
     var reauthAccountIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /** 手动刷新是否正在进行。供顶部刷新按钮与后续下拉刷新共用，只在叶子按钮读取。 */
+    var refreshing by mutableStateOf(false)
+        private set
+
     /** 正文只订阅信件本身的变化，筛选和多选不带动正文重组。 */
     private var contentEpoch by mutableIntStateOf(0)
 
@@ -169,11 +163,22 @@ class MailboxViewModel(
         if (session != previous) {
             publish(previous)
             if (intent.writesLocalMail()) persistLocal(previous, session)
-            if (intent is MailboxIntent.ClearReauth && !showingSamples) {
-                startRealMailPipeline(session.accounts.map { it.id })
-            }
         }
         return outcome.tagResult
+    }
+
+    /** 同邮箱重新登录写入新凭证后调用：清过期标记并重新启动拉信（哪怕之前是 Failed 而非 NeedsReauth）。 */
+    fun onCredentialsUpdated(accountId: String) {
+        onIntent(MailboxIntent.ClearReauth(accountId))
+        if (!showingSamples) {
+            startRealMailPipeline(session.accounts.map { it.id })
+        }
+    }
+
+    /** 手动触发一次当前范围刷新：重试未首拉成功的账号，并对已就绪账号拉取最新增量。 */
+    fun refresh() {
+        if (showingSamples || forgetting || !foreground || !online || refreshing) return
+        restartWatch(forceRefresh = true)
     }
 
     /** 调用方声明为 `() -> Unit` 时用这个，变更仍然只走 [onIntent]。 */
@@ -216,112 +221,16 @@ class MailboxViewModel(
      */
     fun detail(id: String): MailDetailUi? {
         contentEpoch
-        val structural = session.detailOf(id, System.currentTimeMillis(), weekDateStyle) ?: return null
-        if (showingSamples) return structural
-        val reading = if (openedId == id) openedReading else DetailReading.Waiting
-        return structural.copy(reading = reading)
+        return session.detailOf(id, System.currentTimeMillis(), weekDateStyle, isSample = showingSamples)
     }
 
-    /**
-     * 打开一封真信。已经洗好就读 Markdown；还没有就把这一封插到队首。
-     * 这一轮失败就停在失败文案上，过一会儿再试。登录过期则等到重新登录。
-     */
-    fun onMailOpened(id: String) {
-        if (showingSamples) return
-        if (openedId == id) {
-            if (openJob?.isActive == true || openedReading !is DetailReading.Waiting) return
-            openJob = viewModelScope.launch { loadOpenedBody(id) }
-            return
-        }
-        openedId = id
-        openedReading = DetailReading.Waiting
-        openJob?.cancel()
-        openJob = viewModelScope.launch { loadOpenedBody(id) }
-    }
+    /** 供阅读器查询当前邮件的洗好状态与所属账号，不暴露整份会话。 */
+    fun findMail(id: String): Mail? = session.mails.find { it.id == id }
 
-    /**
-     * 删掉本机已下载的正文。列表和账号留着。
-     * 正打开的那封回到等待，并重新获取。
-     */
+    /** 删掉本机已下载的正文并恢复后台洗涤。列表和账号留着。 */
     suspend fun clearMailCache() {
         clearStoredMail()
-        if (showingSamples) return
-        openedReading = DetailReading.Waiting
-        resumeBody()
-        val id = openedId ?: return
-        openJob?.cancel()
-        openJob = viewModelScope.launch { loadOpenedBody(id) }
-    }
-
-    private suspend fun loadOpenedBody(id: String) {
-        var forceWash = false
-        var readMisses = 0
-        while (currentCoroutineContext().isActive && openedId == id) {
-            val mail = session.mails.find { it.id == id } ?: return
-            if (!mail.bodyReady || forceWash) {
-                when (bodyWash.prioritize(id)) {
-                    BodyAttempt.Saved -> forceWash = false
-                    BodyAttempt.Failed -> {
-                        if (openedId != id) return
-                        openedReading = DetailReading.Failed
-                        delay(BODY_RETRY_MS)
-                        continue
-                    }
-                    BodyAttempt.NeedsReauth -> {
-                        if (openedId != id) return
-                        openedReading = DetailReading.Failed
-                        waitUntilLoginFresh(mail.accountId)
-                        if (openedId != id) return
-                        openedReading = DetailReading.Waiting
-                        continue
-                    }
-                }
-            }
-            if (openedId != id) return
-            val text = try {
-                bodyWash.readMarkdown(id)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w("AinsmailBody", "read id=$id ${error.javaClass.simpleName}")
-                null
-            }
-            if (openedId != id) return
-            if (text != null) {
-                openedReading = DetailReading.Markdown(text)
-                return
-            }
-            readMisses++
-            openedReading = DetailReading.Failed
-            forceWash = true
-            val cleared = try {
-                bodyWash.invalidateBody(id)
-                true
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w("AinsmailBody", "invalidate id=$id ${error.javaClass.simpleName}")
-                false
-            }
-            if (!cleared || readMisses >= BODY_READ_MISS_LIMIT) delay(BODY_RETRY_MS)
-        }
-    }
-
-    /** 过期标记出现后，等到用户重新登录再洗。标记没写上时隔一段时间再试，避免空转连 IMAP。 */
-    private suspend fun waitUntilLoginFresh(accountId: String) {
-        if (!awaitReauthMarked(accountId, REAUTH_MARK_MS) &&
-            !awaitReauthMarked(accountId, BODY_REAUTH_RETRY_MS)
-        ) {
-            return
-        }
-        snapshotFlow { accountId !in reauthAccountIds }.first { it }
-    }
-
-    private suspend fun awaitReauthMarked(accountId: String, timeoutMs: Long): Boolean {
-        if (accountId in reauthAccountIds) return true
-        return withTimeoutOrNull(timeoutMs) {
-            snapshotFlow { accountId in reauthAccountIds }.first { it }
-        } != null
+        if (!showingSamples) resumeBody()
     }
 
     /** 在组合里调用。和 [detail] 用同一次订阅。 */
@@ -411,8 +320,6 @@ class MailboxViewModel(
         observeJob = null
         watchJob?.cancel()
         watchJob = null
-        openJob?.cancel()
-        openJob = null
         bodyWash.stop()
     }
 
@@ -423,26 +330,43 @@ class MailboxViewModel(
         }
     }
 
-    private fun restartWatch() {
+    private fun restartWatch(forceRefresh: Boolean = false) {
         watchJob?.cancel()
+        refreshing = forceRefresh
         watchJob = viewModelScope.launch {
-            watchLock.withLock {
-                if (showingSamples || forgetting || !foreground) return@withLock
-                val ids = scopeIds()
-                val section = session.section
-                val unchecked = ids.filter { it !in initiallySynced }
-                if (unchecked.isNotEmpty()) {
-                    if (!online) return@withLock
-                    val result = syncAccounts(unchecked)
-                    showHints(result.hints)
-                    initiallySynced.addAll(result.readyIds)
+            try {
+                watchLock.withLock {
+                    if (showingSamples || forgetting || !foreground) return@withLock
+                    val ids = scopeIds()
+                    val section = session.section
+                    val unchecked = ids.filter { it !in initiallySynced }
+                    val alreadyReady = if (forceRefresh) {
+                        ids.filter { it in initiallySynced }
+                    } else {
+                        emptyList()
+                    }
+                    if (unchecked.isNotEmpty()) {
+                        if (!online) return@withLock
+                        val result = syncAccounts(unchecked)
+                        showHints(result.hints)
+                        initiallySynced.addAll(result.readyIds)
+                    }
+                    if (alreadyReady.isNotEmpty() && foreground && online && !showingSamples) {
+                        val hints = refreshScope(alreadyReady, section)
+                        showHints(hints)
+                    }
+                    if (forceRefresh) refreshing = false
+                    if (!foreground || !online || showingSamples || !currentCoroutineContext().isActive) {
+                        return@withLock
+                    }
+                    val ready = ids.filter { it in initiallySynced }
+                    if (ready.isEmpty()) return@withLock
+                    watchScope(ready, section) { hint ->
+                        viewModelScope.launch { showHints(listOf(hint)) }
+                    }
                 }
-                if (!foreground || !online || showingSamples || !currentCoroutineContext().isActive) return@withLock
-                val ready = ids.filter { it in initiallySynced }
-                if (ready.isEmpty()) return@withLock
-                watchScope(ready, section) { hint ->
-                    viewModelScope.launch { showHints(listOf(hint)) }
-                }
+            } finally {
+                if (forceRefresh) refreshing = false
             }
         }
     }
@@ -530,11 +454,6 @@ class MailboxViewModel(
     }
 
     companion object {
-        private const val BODY_RETRY_MS = 10_000L
-        private const val BODY_READ_MISS_LIMIT = 3
-        private const val REAUTH_MARK_MS = 2_000L
-        private const val BODY_REAUTH_RETRY_MS = 5 * 60_000L
-
         fun factory(
             accounts: List<Account>,
             mails: List<Mail>,
@@ -542,6 +461,7 @@ class MailboxViewModel(
             book: AccountBook,
             observeMails: () -> Flow<List<Mail>>,
             syncAccounts: suspend (List<String>) -> InitialSyncResult,
+            refreshScope: suspend (List<String>, Section) -> List<MailboxSyncHint>,
             watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit) -> Unit,
             pushSeen: suspend (List<String>) -> Unit,
             persistMails: suspend (List<Mail>) -> Unit,
@@ -561,6 +481,7 @@ class MailboxViewModel(
                         book,
                         observeMails,
                         syncAccounts,
+                        refreshScope,
                         watchScope,
                         pushSeen,
                         persistMails,

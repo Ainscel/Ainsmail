@@ -1,5 +1,6 @@
 package com.ainscel.ainsmail.data.imap
 
+import android.util.Log
 import jakarta.mail.FetchProfile
 import jakarta.mail.Flags
 import jakarta.mail.Folder
@@ -155,9 +156,14 @@ private fun readHeaders(
 ): FetchedHeaders {
     folder.fetch(messages, envelopeProfile())
     val headers = messages.mapNotNull { message ->
-        val uid = uidFolder.getUID(message)
-        if (uid <= 0L) return@mapNotNull null
-        toHeader(uid, uidValidity, message)
+        try {
+            val uid = uidFolder.getUID(message)
+            if (uid <= 0L) return@mapNotNull null
+            toHeader(uid, uidValidity, message)
+        } catch (error: Exception) {
+            Log.w("AinsmailSync", "header_parse ${error.javaClass.simpleName}: ${error.message}")
+            null
+        }
     }
     return FetchedHeaders(uidValidity = uidValidity, headers = headers)
 }
@@ -170,19 +176,21 @@ private fun envelopeProfile(): FetchProfile = FetchProfile().apply {
 }
 
 private fun toHeader(uid: Long, uidValidity: Long, message: Message): RemoteHeader {
-    val from = firstAddress(message.from)
+    val from = firstAddress(runCatching { message.from }.getOrNull())
+    val to = runCatching { message.getRecipients(Message.RecipientType.TO) }.getOrNull()
+    val cc = runCatching { message.getRecipients(Message.RecipientType.CC) }.getOrNull()
     return RemoteHeader(
         uid = uid,
         uidValidity = uidValidity,
         fromName = from?.personal?.trim().orEmpty(),
         fromAddress = from?.address.orEmpty(),
-        toCsv = addressCsv(message.getRecipients(Message.RecipientType.TO)),
-        ccCsv = addressCsv(message.getRecipients(Message.RecipientType.CC)),
-        subject = message.subject.orEmpty(),
+        toCsv = addressCsv(to),
+        ccCsv = addressCsv(cc),
+        subject = runCatching { message.subject }.getOrNull().orEmpty(),
         timeMillis = messageTime(message),
         unread = !message.isSet(Flags.Flag.SEEN),
         hasAttachment = false,
-        messageId = normalizeMessageId(message.getHeader("Message-ID")?.firstOrNull()),
+        messageId = normalizeMessageId(runCatching { message.getHeader("Message-ID")?.firstOrNull() }.getOrNull()),
     )
 }
 

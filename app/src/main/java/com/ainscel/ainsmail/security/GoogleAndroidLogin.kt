@@ -1,10 +1,12 @@
 package com.ainscel.ainsmail.security
 
+import android.accounts.Account as SystemAccount
 import android.app.Activity
 import android.content.Intent
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.AccountPicker
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
@@ -47,7 +49,16 @@ enum class GoogleSignInFailure {
 class GoogleAndroidLogin(
     private val io: CoroutineDispatcher,
 ) {
-    fun authorizationRequest(): AuthorizationRequest =
+    /** 始终展示 Google 账号选择器，支持在多账号间切换或新增 Google 账号。 */
+    fun accountPickerIntent(): Intent =
+        AccountPicker.newChooseAccountIntent(
+            AccountPicker.AccountChooserOptions.Builder()
+                .setAllowableAccountsTypes(listOf(GOOGLE_ACCOUNT_TYPE))
+                .setAlwaysShowAccountPicker(true)
+                .build(),
+        )
+
+    fun authorizationRequest(account: SystemAccount? = null): AuthorizationRequest =
         AuthorizationRequest.builder()
             .setRequestedScopes(
                 listOf(
@@ -57,10 +68,11 @@ class GoogleAndroidLogin(
                     Scope(GMAIL_MAIL_SCOPE),
                 ),
             )
+            .apply { if (account != null) setAccount(account) }
             .build()
 
-    suspend fun begin(activity: Activity): AuthorizationResult =
-        Identity.getAuthorizationClient(activity).authorize(authorizationRequest()).await()
+    suspend fun begin(activity: Activity, account: SystemAccount? = null): AuthorizationResult =
+        Identity.getAuthorizationClient(activity).authorize(authorizationRequest(account)).await()
 
     fun resultFromIntent(activity: Activity, data: Intent?): AuthorizationResult =
         Identity.getAuthorizationClient(activity).getAuthorizationResultFromIntent(data)
@@ -189,10 +201,11 @@ class GoogleAndroidLogin(
         return out.toByteArray()
     }
 
-    private companion object {
-        const val HTTP_MILLIS = 20_000
-        const val MAX_TEXT = 256 * 1024
-        const val MAX_PICTURE = 2 * 1024 * 1024
+    companion object {
+        const val GOOGLE_ACCOUNT_TYPE = "com.google"
+        private const val HTTP_MILLIS = 20_000
+        private const val MAX_TEXT = 256 * 1024
+        private const val MAX_PICTURE = 2 * 1024 * 1024
     }
 }
 

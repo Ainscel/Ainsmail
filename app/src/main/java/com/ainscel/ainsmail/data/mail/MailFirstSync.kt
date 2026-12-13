@@ -12,6 +12,9 @@ import com.ainscel.ainsmail.security.ProviderCredentials
 import jakarta.mail.Store
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -41,47 +44,54 @@ class MailFirstSync(
     private val store: MailLocalStore,
     private val io: CoroutineDispatcher,
 ) {
-    private val mutex = Mutex()
+    /** 仅串行化全局 50 封历史预算分配，不阻塞各账号各自的 7 天首拉。 */
+    private val historyMutex = Mutex()
 
-    /** 与 [syncAll] 同一把锁。进行中的首拉先放开锁，再删，避免旧连接把信写回来。 */
+    /** 等该账号正在进行的首拉/保活放开单账号槽位后再删库，避免旧连接把信写回来。 */
     suspend fun forgetAccounts(accountIds: List<String>) {
         if (accountIds.isEmpty()) return
-        mutex.withLock {
-            accountIds.forEach { MailSyncGate.drop(it) }
-            try {
-                for (id in accountIds) MailSyncGate.slot(id).awaitTurn()
-                store.deleteAccounts(accountIds)
-            } finally {
-                accountIds.forEach { MailSyncGate.undrop(it) }
-            }
+        accountIds.forEach { MailSyncGate.drop(it) }
+        try {
+            for (id in accountIds) MailSyncGate.slot(id).awaitTurn()
+            store.deleteAccounts(accountIds)
+        } finally {
+            accountIds.forEach { MailSyncGate.undrop(it) }
         }
     }
 
-    suspend fun syncAll(accountIds: List<String>): List<FirstSyncOutcome> = mutex.withLock {
-        withContext(io) {
-            val outcomes = ArrayList<FirstSyncOutcome>()
-            val now = System.currentTimeMillis()
-            val recentStart = now - FIRST_SYNC_RECENT_DAYS * DAY_MS
-            val historyStart = now - FIRST_SYNC_HISTORY_DAYS * DAY_MS
-            val recentOk = ArrayList<String>()
+    suspend fun syncAll(accountIds: List<String>): List<FirstSyncOutcome> = withContext(io) {
+        val now = System.currentTimeMillis()
+        val recentStart = now - FIRST_SYNC_RECENT_DAYS * DAY_MS
+        val historyStart = now - FIRST_SYNC_HISTORY_DAYS * DAY_MS
 
-            for (accountId in accountIds) {
-                val recent = syncWindow(
-                    accountId = accountId,
-                    sinceEpochMs = recentStart,
-                    untilEpochMs = null,
-                    budget = null,
-                    window = SyncWindow.Recent,
-                )
-                outcomes += recent.outcome
-                if (recent.outcome is FirstSyncOutcome.Ok) recentOk += accountId
-            }
+        // 各账号并发做 7 天首拉，避免单个不可达账号（如无 VPN 的 Gmail）阻塞其他账号。
+        val recentResults = coroutineScope {
+            accountIds.map { accountId ->
+                async {
+                    accountId to syncWindow(
+                        accountId = accountId,
+                        sinceEpochMs = recentStart,
+                        untilEpochMs = null,
+                        budget = null,
+                        window = SyncWindow.Recent,
+                    )
+                }
+            }.awaitAll()
+        }
 
+        val outcomes = ArrayList<FirstSyncOutcome>(recentResults.size)
+        val recentOk = ArrayList<String>(recentResults.size)
+        for ((accountId, recent) in recentResults) {
+            outcomes += recent.outcome
+            if (recent.outcome is FirstSyncOutcome.Ok) recentOk += accountId
+        }
+        if (recentOk.isEmpty()) return@withContext outcomes
+
+        historyMutex.withLock {
             if (!shouldFillHistory(store.countAll())) {
                 store.markHistoryDone(recentOk)
-                return@withContext outcomes
+                return@withLock
             }
-
             val capped = ArrayList<String>()
             for (accountId in recentOk) {
                 val budget = historyFillBudget(store.countAll())
@@ -102,8 +112,8 @@ class MailFirstSync(
                 }
             }
             store.markHistoryDone(capped)
-            outcomes
         }
+        outcomes
     }
 
     private suspend fun syncWindow(
@@ -131,24 +141,36 @@ class MailFirstSync(
                 }
                 val cursor = store.cursor(accountId, folder.name)
                 if (cursor.isDone(window)) continue
-                val fetched = fetchHeadersSince(
-                    store = imap,
-                    folderPath = path,
-                    sinceEpochMs = sinceEpochMs,
-                    untilEpochMs = untilEpochMs,
-                    limit = remaining,
-                )
-                val (recentDone, historyDone) = cursor.doneFlags(window)
-                saveFetched(
-                    accountId = accountId,
-                    folder = folder,
-                    path = path,
-                    fetched = fetched,
-                    cursor = cursor,
-                    recentDone = recentDone,
-                    historyDone = historyDone,
-                )
-                if (remaining != null) remaining -= fetched.headers.size
+                try {
+                    val fetched = fetchHeadersSince(
+                        store = imap,
+                        folderPath = path,
+                        sinceEpochMs = sinceEpochMs,
+                        untilEpochMs = untilEpochMs,
+                        limit = remaining,
+                    )
+                    val (recentDone, historyDone) = cursor.doneFlags(window)
+                    saveFetched(
+                        accountId = accountId,
+                        folder = folder,
+                        path = path,
+                        fetched = fetched,
+                        cursor = cursor,
+                        recentDone = recentDone,
+                        historyDone = historyDone,
+                    )
+                    if (remaining != null) remaining -= fetched.headers.size
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(
+                        TAG,
+                        "imap_folder account=$accountId provider=${credentials.providerTag()} " +
+                            "folder=${folder.name} ${error.javaClass.simpleName}: ${error.message}",
+                    )
+                    // 收件箱失败才判定本账号首拉失败；其他辅助夹异常跳过，避免拖垮收件箱。
+                    if (folder == RemoteFolder.Inbox) throw error
+                }
             }
             FirstSyncOutcome.Ok
             }
@@ -187,9 +209,15 @@ class MailFirstSync(
         block: suspend (Store) -> FirstSyncOutcome,
     ): FirstSyncOutcome {
         return when (val connected = openImapStore(credentials)) {
-            is ImapConnectResult.NeedsReauth -> FirstSyncOutcome.NeedsReauth(accountId)
+            is ImapConnectResult.NeedsReauth -> {
+                Log.w(TAG, "imap_reauth account=$accountId provider=${credentials.providerTag()}")
+                FirstSyncOutcome.NeedsReauth(accountId)
+            }
             is ImapConnectResult.Failed -> {
-                Log.w(TAG, "imap_connect account=$accountId reason=${connected.reason}")
+                Log.w(
+                    TAG,
+                    "imap_connect account=$accountId provider=${credentials.providerTag()} reason=${connected.reason}",
+                )
                 FirstSyncOutcome.Failed(accountId, connected.reason)
             }
             is ImapConnectResult.Ok -> {
@@ -200,7 +228,8 @@ class MailFirstSync(
                 } catch (error: Exception) {
                     Log.w(
                         TAG,
-                        "imap_sync account=$accountId ${error.javaClass.simpleName}: ${error.message}",
+                        "imap_sync account=$accountId provider=${credentials.providerTag()} " +
+                            "${error.javaClass.simpleName}: ${error.message}",
                     )
                     FirstSyncOutcome.Failed(
                         accountId,
@@ -238,4 +267,9 @@ private fun FolderSyncCursorEntity?.isDone(window: SyncWindow): Boolean = when (
 private fun FolderSyncCursorEntity?.doneFlags(window: SyncWindow): Pair<Boolean, Boolean> = when (window) {
     SyncWindow.Recent -> true to (this?.historySyncDone == true)
     SyncWindow.History -> (this?.recentSyncDone == true) to true
+}
+
+private fun ProviderCredentials.providerTag(): String = when (this) {
+    is ProviderCredentials.Qq -> "qq"
+    is ProviderCredentials.Gmail -> "gmail"
 }

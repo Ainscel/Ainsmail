@@ -154,6 +154,14 @@ class SecretStore(context: Context) {
         private const val GCM_TAG_BITS = 128
         private val gates = HashMap<String, Any>()
 
+        @Volatile
+        private var sharedInstance: SecretStore? = null
+
+        fun shared(context: Context): SecretStore =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: SecretStore(context.applicationContext).also { sharedInstance = it }
+            }
+
         private fun gateFor(path: String): Any = synchronized(gates) {
             gates.getOrPut(path) { Any() }
         }

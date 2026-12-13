@@ -21,6 +21,8 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -59,6 +61,22 @@ class MailLiveSync(
             if (MailSyncGate.isDropped(accountId)) continue
             if (store.pendingSeen(accountId).isEmpty()) continue
             pushSeenAccount(accountId)
+        }
+    }
+
+    /** 手动刷新当前范围的远程夹（并发按账号拉取），供刷新按钮与后续下拉刷新共用。 */
+    suspend fun refreshScope(
+        accountIds: List<String>,
+        section: Section,
+    ): List<FirstSyncOutcome> {
+        if (accountIds.isEmpty()) return emptyList()
+        val folder = idleFolder(section)
+        return withContext(io) {
+            coroutineScope {
+                accountIds.map { accountId ->
+                    async { refreshAccount(accountId, folder, allowWindow = true) }
+                }.awaitAll()
+            }
         }
     }
 

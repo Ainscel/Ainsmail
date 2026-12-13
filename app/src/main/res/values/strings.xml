@@ -90,7 +90,6 @@
     <string name="detail_body_waiting">正在整理这封邮件</string>
     <string name="detail_body_failed">这封邮件暂时没有整理好</string>
     <string name="detail_original">按原版式查看</string>
-    <string name="detail_original_pending">原版式查看还没接上</string>
     <string name="detail_original_failed">这次没有换成原版式</string>
     <string name="detail_images">显示这一封的图片</string>
     <string name="detail_images_failed">这封邮件的图片没有加载</string>
@@ -112,6 +111,10 @@
     <string name="settings_week_date_hint">只影响本周里昨天及更早的信。今天两种方式都只显示时间。本周以外仍是月日。</string>
     <string name="settings_week_date_calendar">始终按照日期显示</string>
     <string name="settings_week_date_relative">按照相对关系显示</string>
+    <string name="settings_remote_images">邮件图片</string>
+    <string name="settings_remote_images_hint">默认不自动加载外部图片。选择自动加载后，打开含外部图片的邮件会自动拉取。</string>
+    <string name="settings_remote_images_block">不自动加载图片</string>
+    <string name="settings_remote_images_auto">自动加载图片</string>
     <string name="settings_notifications">通知</string>
     <string name="settings_privacy">隐私</string>
     <string name="settings_storage">存储</string>

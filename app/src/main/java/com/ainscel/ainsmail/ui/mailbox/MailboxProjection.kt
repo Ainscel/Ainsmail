@@ -141,11 +141,12 @@ private fun scanRows(
     return ScannedRows(sectionMailIds, entries)
 }
 
-/** 按导航给出的 id 取正文展示。打开哪封信不写进会话，这里也不读列表行。 */
+/** 按导航给出的 id 取正文信头展示。打开哪封信不写进会话，这里也不读列表行。 */
 fun MailboxSession.detailOf(
     id: String,
     now: Long,
     weekDate: WeekDateStyle = WeekDateStyle.Date,
+    isSample: Boolean = false,
 ): MailDetailUi? {
     val mail = mails.find { it.id == id } ?: return null
     val accountName = accounts.find { it.id == mail.accountId }?.name.orEmpty()
@@ -153,7 +154,8 @@ fun MailboxSession.detailOf(
         subject = mail.subject,
         fromName = mail.fromName,
         metaLine = "$accountName · ${formatMailTime(mail.timeMillis, now, weekDate = weekDate)}",
-        reading = DetailReading.Markdown(mail.body),
+        isSample = isSample,
+        sampleBody = if (isSample) mail.body else null,
     )
 }
 

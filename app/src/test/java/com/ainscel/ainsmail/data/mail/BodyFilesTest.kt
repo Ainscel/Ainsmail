@@ -40,7 +40,13 @@ class BodyFilesTest {
         val relative = bodyRelativeDir("account-1", "Inbox", "account-1:Inbox:3")
         files.write(relative, "<p>图</p><img alt=\"图\" src=\"https://cdn.example/a.png\">", "图")
         assertEquals(true, files.readHtml(relative)?.allowsImages)
+        assertEquals(false, files.readHtml(relative)?.hasBlockedImages)
         assertFalse(htmlAllowsImages("文字里写了 &lt;img&gt;"))
+
+        val blockedDir = bodyRelativeDir("account-1", "Inbox", "account-1:Inbox:4")
+        files.write(blockedDir, "<p><span class=\"ainsmail-img-placeholder\" data-remote-img=\"1\">封面</span></p>", "封面")
+        assertEquals(false, files.readHtml(blockedDir)?.allowsImages)
+        assertEquals(true, files.readHtml(blockedDir)?.hasBlockedImages)
     }
 
     @Test

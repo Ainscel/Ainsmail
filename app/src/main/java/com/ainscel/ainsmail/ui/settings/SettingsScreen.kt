@@ -86,11 +86,14 @@ fun SettingsSectionPane(
         SettingsSection.Display -> {
             val badge by display.accountBadge.collectAsState()
             val weekDate by display.weekDateStyle.collectAsState()
+            val remoteImages by display.remoteImageStyle.collectAsState()
             DisplaySettings(
                 badgeStyle = badge,
                 onBadge = display::setAccountBadge,
                 weekDate = weekDate,
                 onWeekDate = display::setWeekDateStyle,
+                remoteImages = remoteImages,
+                onRemoteImages = display::setRemoteImageStyle,
                 title = title,
                 onBack = onBack,
                 modifier = modifier,

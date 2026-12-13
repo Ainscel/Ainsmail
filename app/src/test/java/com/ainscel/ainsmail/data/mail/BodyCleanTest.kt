@@ -84,6 +84,7 @@ class BodyCleanTest {
         assertFalse(blocked.contains("base64"))
         assertTrue(blocked.contains("封面"))
         assertTrue(blocked.contains("图片"))
+        assertTrue(htmlHasBlockedImages(blocked))
         val markdown = mailHtmlToMarkdown(blocked)
         assertTrue(markdown.contains("封面"))
         assertTrue(markdown.contains("图片"))
@@ -91,11 +92,16 @@ class BodyCleanTest {
 
         val allowed = sanitizeMailHtml(html, loadRemoteImages = true)
         assertTrue(allowed.contains("https://cdn.example/a.png"))
+        assertFalse(htmlHasBlockedImages(allowed))
         assertFalse(allowed.contains("http://cdn.example/b.png"))
         assertFalse(allowed.contains("cid:"))
         assertFalse(allowed.contains("base64"))
         assertTrue(allowed.contains("普通"))
         assertTrue(allowed.contains("内嵌"))
+
+        // 纯文本与伪造标记都不应触发外链图加载按钮
+        val plainOnly = sanitizeMailHtml("""<p><span data-remote-img="1">假占位</span></p>""")
+        assertFalse(htmlHasBlockedImages(plainOnly))
     }
 
     @Test

@@ -1,15 +1,21 @@
 package com.ainscel.ainsmail.ui.nav
 
 import android.app.Activity
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,14 +23,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.ainscel.ainsmail.R
@@ -34,17 +40,20 @@ import com.ainscel.ainsmail.data.mail.MailBodyPipeline
 import com.ainscel.ainsmail.data.mail.MailFirstSync
 import com.ainscel.ainsmail.data.mail.MailLiveSync
 import com.ainscel.ainsmail.data.mail.MailLocalStore
-import com.ainscel.ainsmail.data.mail.MailSyncGate
 import com.ainscel.ainsmail.data.mail.scheduleInboxSync
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.data.sampleCatalog
 import com.ainscel.ainsmail.data.sampleMails
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.Provider
+import com.ainscel.ainsmail.model.RemoteImageStyle
 import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.SecretStore
 import com.ainscel.ainsmail.ui.account.AccountLoginLayer
 import com.ainscel.ainsmail.ui.account.AccountLoginViewModel
+import com.ainscel.ainsmail.ui.detail.MailReaderViewModel
+import com.ainscel.ainsmail.ui.detail.MailWebHost
+import com.ainscel.ainsmail.ui.detail.ReaderBodyPort
 import com.ainscel.ainsmail.ui.mailbox.BodyWash
 import com.ainscel.ainsmail.ui.mailbox.InitialSyncResult
 import com.ainscel.ainsmail.ui.mailbox.MailboxIntent
@@ -57,25 +66,32 @@ import com.ainscel.ainsmail.ui.shell.rememberSplitFraction
 import kotlinx.coroutines.Dispatchers
 
 @Composable
-fun MailApp(modifier: Modifier = Modifier) {
+fun MailApp(
+    modifier: Modifier = Modifier,
+    debugOverlay: @Composable RowScope.() -> Unit = {},
+) {
     val context = LocalContext.current
     val appContext = context.applicationContext
-    val secrets = remember { SecretStore(appContext) }
-    val book = remember { AccountBook(appContext, secrets) }
-    val display = remember { DisplayPreferences(appContext) }
+    val secrets = remember { SecretStore.shared(appContext) }
+    val book = remember { AccountBook.shared(appContext, secrets) }
+    val display = remember { DisplayPreferences.shared(appContext) }
     val mailStore = remember { MailLocalStore(appContext, Dispatchers.IO) }
     val firstSync = remember(book, mailStore) { MailFirstSync(book, mailStore, Dispatchers.IO) }
     val liveSync = remember(book, mailStore) { MailLiveSync(book, mailStore, Dispatchers.IO) }
-    val bodyWash = remember(book, mailStore) {
-        val pipeline = MailBodyPipeline(book, mailStore, Dispatchers.IO)
+    val pipeline = remember(book, mailStore, display) {
+        MailBodyPipeline(
+            book = book,
+            store = mailStore,
+            io = Dispatchers.IO,
+            autoLoadRemoteImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
+        )
+    }
+    val bodyWash = remember(pipeline) {
         BodyWash(
             attach = pipeline::attach,
             resume = pipeline::resume,
             pause = pipeline::pause,
             stop = pipeline::stop,
-            prioritize = pipeline::prioritizeAndAwait,
-            readMarkdown = mailStore::readMarkdown,
-            invalidateBody = mailStore::invalidateBody,
         )
     }
     val mailboxFactory = remember(book, mailStore, firstSync, liveSync, display, bodyWash) {
@@ -86,6 +102,9 @@ fun MailApp(modifier: Modifier = Modifier) {
             book = book,
             observeMails = mailStore::observeMails,
             syncAccounts = { ids -> initialSync(mailStore, firstSync, ids) },
+            refreshScope = { ids, section ->
+                liveSync.refreshScope(ids, section).mapNotNull { it.toHint() }
+            },
             watchScope = { ids, section, onHint ->
                 liveSync.watch(ids, section) { outcome ->
                     outcome.toHint()?.let(onHint)
@@ -101,6 +120,23 @@ fun MailApp(modifier: Modifier = Modifier) {
         )
     }
     val mailbox = viewModel<MailboxViewModel>(factory = mailboxFactory)
+    val webHost = remember { MailWebHost.shared() }
+    val readerFactory = remember(pipeline, mailStore, mailbox, webHost) {
+        MailReaderViewModel.factory(
+            port = ReaderBodyPort(
+                prioritize = pipeline::prioritizeAndAwait,
+                readMarkdown = mailStore::readMarkdown,
+                readHtml = mailStore::readHtml,
+                reloadImages = pipeline::reloadImages,
+                invalidateBody = mailStore::invalidateBody,
+                findMail = mailbox::findMail,
+                reauthAccountIds = { mailbox.reauthAccountIds },
+                autoLoadImages = { display.remoteImageStyle.value == RemoteImageStyle.AutoLoad },
+            ),
+            initialWebCreated = webHost.isCreated,
+        )
+    }
+    val reader = viewModel<MailReaderViewModel>(factory = readerFactory)
     val login = viewModel<AccountLoginViewModel>(factory = AccountLoginViewModel.factory(context, book))
     val chrome = mailbox.chrome
     val backStack = rememberNavBackStack(MailListRoute)
@@ -111,42 +147,22 @@ fun MailApp(modifier: Modifier = Modifier) {
     var addDialog by rememberSaveable { mutableStateOf(false) }
     var unavailable by remember { mutableStateOf<UnavailableHint?>(null) }
     val splitFraction = rememberSplitFraction()
-    var scrolling by remember { mutableStateOf(false) }
-    var resizing by remember { mutableStateOf(false) }
-    val processLifecycle = remember { ProcessLifecycleOwner.get().lifecycle }
+    val tracker = remember { InteractionTracker() }
 
-    DisposableEffect(processLifecycle, mailbox) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> {
-                    MailSyncGate.foreground = true
-                    mailbox.setForeground(true)
-                }
-                Lifecycle.Event.ON_STOP -> {
-                    MailSyncGate.foreground = false
-                    mailbox.setForeground(false)
-                }
-                else -> Unit
-            }
-        }
-        processLifecycle.addObserver(observer)
-        if (processLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            MailSyncGate.foreground = true
-            mailbox.setForeground(true)
-        }
-        onDispose {
-            processLifecycle.removeObserver(observer)
-            MailSyncGate.foreground = false
-            mailbox.setForeground(false)
-        }
-    }
+    ReaderLifecycleEffect(
+        tracker = tracker,
+        overlay = overlay,
+        scope = scope,
+        mailbox = mailbox,
+        reader = reader,
+        webHost = webHost,
+        mailStore = mailStore,
+        snackbarHostState = snackbarHostState,
+    )
     LaunchedEffect(mailbox) {
         appContext.onlineNetwork().collect { mailbox.setOnline(it) }
     }
     LaunchedEffect(Unit) { scheduleInboxSync(appContext) }
-    LaunchedEffect(scrolling, resizing, overlay.animating) {
-        mailbox.setSnapshotPaused(scrolling || resizing || overlay.animating)
-    }
 
     MailboxNoticeEffect(
         notice = chrome.notice,
@@ -163,7 +179,11 @@ fun MailApp(modifier: Modifier = Modifier) {
         val saved = login.saved
         if (saved.tick == 0L) return@LaunchedEffect
         val id = saved.accountId ?: return@LaunchedEffect
-        mailbox.perform(MailboxIntent.ClearReauth(id))
+        if (saved.updatedExisting) {
+            mailbox.onCredentialsUpdated(id)
+        } else {
+            mailbox.perform(MailboxIntent.ClearReauth(id))
+        }
     }
     LaunchedEffect(chrome.sectionMailIds) {
         val openId = backStack.filterIsInstance<MailDetailRoute>().lastOrNull()?.mailId ?: return@LaunchedEffect
@@ -171,24 +191,33 @@ fun MailApp(modifier: Modifier = Modifier) {
     }
     OverlayBackHandler(overlay, scope)
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-    ) { innerPadding ->
+    Box(modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+        ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding)) {
             val wide = isWideWindow(maxWidth)
-            val strategy = rememberTwoPaneStrategy(wide, splitFraction) { resizing = it }
+            val strategy = rememberTwoPaneStrategy(wide, splitFraction) { tracker.resizing = it }
             val panelWidth = minOf(300.dp, maxWidth * 0.88f)
             val panelWidthPx = with(LocalDensity.current) { panelWidth.toPx() }
-            Box(Modifier.fillMaxSize()) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .watchPress { tracker.pressed = it },
+            ) {
                 MailNavHost(
                     mailbox = mailbox,
+                    reader = reader,
+                    webHost = webHost,
                     book = book,
                     secrets = secrets,
                     display = display,
                     onRelogin = { account ->
                         when (account.provider) {
-                            Provider.Gmail -> (context as? Activity)?.let(login::startGmail)
+                            Provider.Gmail -> (context as? Activity)?.let {
+                                login.startGmail(it, account.address)
+                            }
                             Provider.Qq -> login.openQq(account.address, account.name)
                         }
                     },
@@ -200,7 +229,7 @@ fun MailApp(modifier: Modifier = Modifier) {
                         unavailable = UnavailableHint(kind, System.nanoTime())
                     },
                     onExit = { (context as? Activity)?.finish() },
-                    onScrollActive = { scrolling = it },
+                    onScrollActive = { tracker.scrolling = it },
                 )
                 AccountOverlay(
                     progress = overlay::progress,
@@ -231,6 +260,19 @@ fun MailApp(modifier: Modifier = Modifier) {
                 )
             }
         }
+        }
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 12.dp)
+                .zIndex(100f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TemporaryRefreshPill(mailbox = mailbox)
+            debugOverlay()
+        }
     }
 
     if (addDialog) {
@@ -250,6 +292,24 @@ fun MailApp(modifier: Modifier = Modifier) {
         login = login,
         snackbarHostState = snackbarHostState,
     )
+}
+
+/** 临时手动刷新按钮，放在「记帧」旁边；只在叶子内读 refreshing，不触发根部重组。 */
+@Composable
+private fun TemporaryRefreshPill(mailbox: MailboxViewModel) {
+    val refreshing = mailbox.refreshing
+    Surface(
+        onClick = mailbox::refresh,
+        enabled = !refreshing,
+        shape = CircleShape,
+        color = if (refreshing) Color(0xCC455A64) else Color(0xCC1B3A4B),
+    ) {
+        Text(
+            text = if (refreshing) "刷新中" else "刷新",
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            color = Color.White,
+        )
+    }
 }
 
 private suspend fun initialSync(

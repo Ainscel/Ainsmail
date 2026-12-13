@@ -2,6 +2,7 @@ package com.ainscel.ainsmail.ui.account
 
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -18,12 +19,20 @@ internal fun AccountLoginLayer(
     snackbarHostState: SnackbarHostState,
 ) {
     val activity = LocalContext.current as Activity
+    val accountPickerLauncher = rememberLauncherForActivityResult(StartActivityForResult()) { result ->
+        login.onAccountPickerResult(activity, result)
+    }
     val authorizationLauncher = rememberLauncherForActivityResult(StartIntentSenderForResult()) { result ->
         login.onAuthorizationResult(activity, result)
     }
     val savedMessage = stringResource(R.string.account_saved)
     val failureMessage = login.state.failure?.let { accountErrorText(it) }
     val sheet = login.state.sheet
+    LaunchedEffect(login.state.accountPickerRequest) {
+        val intent = login.state.accountPickerRequest ?: return@LaunchedEffect
+        login.onAccountPickerLaunched()
+        accountPickerLauncher.launch(intent)
+    }
     LaunchedEffect(login.state.authorizationRequest) {
         val request = login.state.authorizationRequest ?: return@LaunchedEffect
         login.onAuthorizationLaunched()

@@ -10,6 +10,8 @@ import org.jsoup.nodes.TextNode
 internal const val MAIL_PREVIEW_CHARS = 80
 
 private const val IMAGE_PLACEHOLDER = "图片"
+internal const val BLOCKED_IMAGE_CLASS = "ainsmail-img-placeholder"
+internal const val BLOCKED_IMAGE_ATTR = "data-remote-img"
 
 /** 整棵丢掉。这里面是可执行内容、外部文档或媒体插件，不能当成正文留下。 */
 private val DROP_TAGS = setOf(
@@ -128,8 +130,8 @@ private fun sanitizeDocument(html: String, loadRemoteImages: Boolean): Sanitized
     val styles = extractSafeStyles(doc)
     val body = doc.body()
     removeHidden(body)
-    rewriteImages(body, loadRemoteImages)
     stripTags(body, loadRemoteImages)
+    rewriteImages(body, loadRemoteImages)
     return SanitizedDocument(styles, body)
 }
 
@@ -271,10 +273,18 @@ private fun rewriteImages(root: Element, loadRemoteImages: Boolean) {
     for (image in root.select("img").toList()) {
         val alt = image.attr("alt").trim().ifEmpty { IMAGE_PLACEHOLDER }
         val src = image.attr("src").trim()
-        if (loadRemoteImages && src.startsWith("https://")) {
-            if (image.attr("alt").isBlank()) image.attr("alt", alt)
-        } else {
-            image.replaceWith(TextNode(alt))
+        when {
+            loadRemoteImages && src.startsWith("https://") -> {
+                if (image.attr("alt").isBlank()) image.attr("alt", alt)
+            }
+            !loadRemoteImages && src.startsWith("https://") -> {
+                val placeholder = Element("span")
+                    .addClass(BLOCKED_IMAGE_CLASS)
+                    .attr(BLOCKED_IMAGE_ATTR, "1")
+                    .text(alt)
+                image.replaceWith(placeholder)
+            }
+            else -> image.replaceWith(TextNode(alt))
         }
     }
 }
@@ -316,7 +326,7 @@ private fun cleanAttributes(element: Element, loadRemoteImages: Boolean) {
             }
             key == "src" && name == "img" -> {
                 val src = attr.value.trim()
-                if (!(loadRemoteImages && src.startsWith("https://"))) element.removeAttr(attr.key)
+                if (!src.startsWith("https://")) element.removeAttr(attr.key)
             }
             key == "href" || key == "src" -> element.removeAttr(attr.key)
             key == "background" -> {

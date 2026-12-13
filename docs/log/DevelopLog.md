@@ -562,3 +562,64 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - 修复 `ImapTextFetch.kt`：`readLimited` 改为 `readLimitedChars` 循环按 8KB 小块读取直到 EOF 或 500,000 字符上限，避免网络分块流只返回第一块就截断长邮件，同时避免短邮件一次性分配 1MB 字符数组；新增 `ImapTextFetchTest`。
 - 新增 `CssSanitizer.kt` 线性扫描 CSS 清洗器，升级 `BodyClean.kt`：用 `Jsoup.parse` 统一提取 `<head>` 与 `<body>` 中的 `<style>`，保留布局与 `@media` / `@supports` 响应式规则，拦截 `@import`、`@font-face`、`url()`、`image-set()`、`expression()`、`javascript:`、反斜杠转义绕过、`position:fixed` 与 `</style>` 闭合逃逸；行内样式复用同一安全值校验；Markdown 提取跳过 `<style>`，不把 CSS 泄露进正文或预览；补充 `BodyCleanTest`。
 - `:app:testDebugUnitTest` 与 `:app:compileDebugKotlin` 全部通过。
+
+## 2026-12-13 05:40
+
+按新方案完成 Task 3.2：阅读与单个复用 WebView。
+
+- **独立阅读器状态协调**：新建 `MailReaderState.kt`（纯决策状态机 `ReaderWebPolicy` + 不可变状态 `ReaderUiState` / `ReaderBodyState`）与 `MailReaderViewModel.kt`，将正文加载、Markdown/HTML 交接、图片重载与 WebView 调度全部迁出 `MailboxViewModel`（同时瘦身 `MailboxViewModel` 与 `MailboxUiState`）。
+- **单复用 WebView 宿主**：新建 `MailWebHost.kt` 与 `MailHtmlWrapper.kt`。进程内固定维护单个 WebView，通过 `MutableContextWrapper` 挂载时绑定 Activity、摘除时切回 `applicationContext`；通过 `WebView.postVisualStateCallback`（加 250ms 兜底）确认首帧绘制完成后才回调交接；采用 `useWideViewPort` + `loadWithOverviewMode` + 无强锁 `initial-scale` 的 viewport，让 600px 固定宽表格邮件自动缩放到内容栏内并支持双指缩放。
+- **零白屏交接与零根部重组**：`MailDetailPane` 将唯一 WebView 以 `View.VISIBLE` 置于底层（`TouchGatedFrameLayout` 在非原版式态拦截触摸 + `holdWidthUntilSettled` 保证分栏拖动 120fps 零重排、松手后重适配），上层不透明 Markdown/状态遮罩在首帧就绪后仅自身淡出 220ms；新建 `ReaderLifecycleEffect.kt` 与 `InteractionTracker`，将按压/滑动/分栏状态隔离在无 UI 子树的叶子 Composable 中。
+- **精确识别外链图片**：`BodyClean` 为被拦截的 `https://` 外链图写入 `data-remote-img="1"` 占位标记，`StoredHtml.hasBlockedImages` 据此精确控制「显示这一封的图片」按钮显隐，纯文本邮件不再误显示。
+- 新增 `ReaderWebPolicyTest`、`MailHtmlWrapperTest`，补充 `BodyCleanTest` 与 `BodyFilesTest`；`:app:testDebugUnitTest` 与 `:app:compileDebugKotlin` 全部通过（零警告）。
+
+
+## 2026-12-13 12:20
+
+从 `.cursor/skills` 精选导入 5 个 Android / Compose 官方技能到 `.agents/skills`：
+
+- 导入：`jetpack-compose-performance`、`navigation-3`、`navigation-event`、`adaptive`、`edge-to-edge`（含各自 `references/` 目录及 `LICENSE.txt`）。
+- 其余构建升级、XML 迁移、Glance 小组件、Play Billing 与 Credential Manager 等技能未导入；`anr-audit-and-fix`、`r8-analyzer`、`android-profiler` 等留待后续对应阶段按需引入。
+
+## 2026-12-13 12:52
+
+修复 Gmail 多账号无法选号，以及首拉串行阻塞与容错问题。
+
+- **Gmail 支持选择账号**：`GoogleAndroidLogin` 增加 `accountPickerIntent()`（`AccountPicker` + `com.google` + `alwaysShowAccountPicker = true`）及 `authorizationRequest(account)`；新增 Gmail 时在 `AccountLoginViewModel` / `AccountLoginLayer` 中先拉起 Google 账号选择器再把选定账号传给 `AuthorizationClient.authorize()`，不再被 Play 服务静默复用上次授权账号；设置页「重新登录」直接传入原邮箱定向续期。
+- **并发首拉与容错隔离**：`MailFirstSync.syncAll` 改为按账号并发执行 7 天首拉，避免不可达账号（如无 VPN 时 `imap.gmail.com:993` 超时或连接中断）阻塞其他账号（如 QQ）；辅助文件夹（草稿/已发送/已删除）异常不再拖垮整账号首拉；`ImapHeaderFetch` 补齐单封信头与地址解析容错；同步日志附带 `provider` 标识。
+- **重登触发与状态一致性**：`AccountWrite.Saved` 区分新增与覆盖（`updatedExisting`），同邮箱重新登录走 `MailboxViewModel.onCredentialsUpdated` 必触发重新拉信（不局限于 `reauthAccountIds`）；`AccountBook.shared` / `SecretStore.shared` 进程内共享单例，避免配置变更或授权返回重建 Activity 时与 ViewModel 实例分裂。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 13:18
+
+修复双栈网络下 Gmail IMAP 建连失败、详情页 WebView 视口被底部按钮裁切，以及 WebView 已就绪时切信仍闪出 Markdown 的问题。
+
+- **IMAP 双栈 IPv4 优先与 SNI/主机名校验**：`ImapSession` 新增 `connectWithDualStackFallback` 与 `SniVerifiedSslSocketFactory`，在双栈网络（如仅代理 IPv4 的旁路由/路由器环境）下优先连接解析到的 IPv4 并对原始域名发送 TLS SNI 及执行系统 `HostnameVerifier` 校验，失败时再回退默认解析，解决 Angus Mail 取首条不可达 IPv6 导致 `Software caused connection abort` 的问题。
+- **详情页 WebView 全高度展示**：去掉 `MailDetailPane.SingleWebViewSlot` 外层的 `.padding(bottom = bottomClearance)`，让 WebView 占满标题行以下全部垂直空间，右下角按钮浮于内容之上；`MailHtmlWrapper` 底部滚动留白增至 `96px`，保证滚到底部时末行不被遮挡。
+- **消除 WebView 已就绪时的 Markdown 闪烁**：`ReaderBodyState` 新增 `LoadingHtml`，`ReaderWebPolicy` 新增 `isExpectingHtml`；当 WebView 已建好且目标邮件正文已就绪时，切信直接以纯底色等待 HTML 首帧完成并切入（失败或 WebView 释放时仍无缝回退 Markdown），不再先闪 Markdown 或等待文案；补充 `ReaderWebPolicyTest`。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 13:43
+
+新增手动刷新按钮（位于「记帧」旁）并按方案 B 实现详情页原生标题与正文联动滚动。
+
+- **手动刷新**：`MailLiveSync` 新增 `refreshScope`（按账号并发增量拉取），`MailboxViewModel` 新增可复用的 `refresh()` 与 `refreshing` 状态（重试未首拉成功账号 + 拉取已就绪账号最新增量，后续可直接接下拉刷新）；`MailApp` / `MainActivity` 将临时「刷新」胶囊并排放在右上角「记帧」左侧；`ImapSession` 收紧双栈连接超时并补充 IPv4 回退日志。
+- **详情页原生标题联动滚动（方案 B）**：新增 `DetailHeaderScrollState`（`DetailHeaderScroll.kt`），`MailDetailPane` 通过自定义 `LinkedHeaderBodyLayout` 保持 WebView 始终全高度测量、仅在 placement 阶段按 `headerOffsetPx` 平移（滚动零重组、零重排）；`TouchGatedFrameLayout` 接管首段单指纵向拖动与惯性并在标题收起后无缝移交 Chromium 原生惯性，保留双指缩放、横滑与长按选词；Markdown / 等待态标题同步并入同一纵向滚动流；新增 `DetailHeaderScrollTest`。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 14:19
+
+补齐详情页从正文底部惯性滚回顶部时自动续接展开标题，并将「刷新 / 记帧」两个临时按钮移至底部居中。
+
+- **回顶惯性续接展开标题**：`TouchGatedFrameLayout`（`MailWebHost.kt`）绑定子 WebView 的 `OnScrollChangeListener`，在 Chromium 原生回顶惯性滚动期间实时估算向上速度（并在离手时记录短距兜底速度）；当 `scrollY` 冲到 `0` 且标题仍处于收起态时，立刻把剩余速度交接给 `OverScroller` 平滑展开原生标题，消除停在标题下方的截断感；摘除与销毁时清理监听。
+- **底部居中临时按钮**：`MailApp` / `MainActivity` 将「刷新」与「记帧」移至 `Alignment.BottomCenter` 并适配 `navigationBarsPadding()`，避开顶部栏位。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 14:23
+
+在「设置 → 显示」中新增邮件外链图片加载偏好（默认不自动加载，可切换为自动加载）。
+
+- 新增 `RemoteImageStyle`（`Block` / `AutoLoad`），持久化写入 `DisplayPreferences`（`ainsmail-display`，默认 `Block`，并收口为进程单例 `DisplayPreferences.shared`）。
+- `DisplaySettings` / `SettingsScreen` 复用 `ChoiceGroup` 展示「不自动加载图片 / 自动加载图片」单选组。
+- `MailBodyPipeline` 洗涤新邮件时读取该偏好决定是否保留安全外链图；`MailReaderViewModel` 打开此前已落盘但曾拦截外链图的邮件时，若用户已开启自动加载，先零等待显示已缓存正文再异步自动补洗外链图并就地刷新 WebView。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。

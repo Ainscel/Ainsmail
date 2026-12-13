@@ -23,8 +23,8 @@ class InboxSyncWorker(
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         if (MailSyncGate.foreground) return Result.success()
-        val secrets = SecretStore(applicationContext)
-        val book = AccountBook(applicationContext, secrets)
+        val secrets = SecretStore.shared(applicationContext)
+        val book = AccountBook.shared(applicationContext, secrets)
         book.load()
         val ready = book.directory.value as? AccountDirectory.Ready ?: return Result.success()
         if (ready.accounts.isEmpty()) return Result.success()
