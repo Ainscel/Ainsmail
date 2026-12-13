@@ -686,3 +686,11 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 - **并发防重入与写回**：新建 `GmailTokenRefresher.kt`，按 `accountId` 加锁并在锁内二次校验最新凭证，合并并发续期请求后写回 `AccountBook.updateGmailAccess`；若服务器拒签后 Play 仍返回同一旧令牌则直接上报需重登，避免死循环。
 - **统一 IMAP 连接入口**：新建 `ImapConnector.kt`，统一处理本地过期先续期、未过期被服务器拒签后强制续期重连一次；通过 `AppGraph` 注入 `MailFirstSync`、`MailLiveSync`（含 `InboxSyncWorker` 后台定时拉取）与 `MailBodyPipeline`，消除多处重复的取凭证与建连样板代码。
 - 新增 `GmailTokenRefresherTest`（6 项）与 `ImapConnectorTest`（5 项）；`:app:testDebugUnitTest`（126 项）与 `:app:compileDebugKotlin` 全部通过。
+
+## 2026-12-13 17:28
+
+重写 `DevelopTask.md` 第 4 项「分类与标签池」并同步更新 `docs/prd/需求文档.md`（版本 0.5）。未改业务代码。
+
+- 将 Task 4 拆分为 **4.1 标签池引擎、本地持久化与管理**（纯离线：衰减/晋升/复活纯函数引擎、Room v4→v5 `tag_words` 表与分类状态列、移除 `LocalMailOverlay` 临时内存抄写、多选打标弹窗补已有词选择、设置新增「标签」管理栏目）与 **4.2 DeepSeek 分类管道、提示词与队列调度**（在线模型接入、Prompt 加固、并发队列、退避/鉴权暂停与「分类中」精细化展示）。
+- 确认 DeepSeek V4 官方 OpenAI 兼容接口（`https://api.deepseek.com/chat/completions`）与默认模型 `deepseek-flash` 保持不变，调用时显式关闭思考（`thinking: {"type": "disabled"}`）并启用低温度与 JSON 输出格式以追求速度与成本控制。
+- 修正需求与边界：自动分类仅限收件箱及已归档原收件箱邮件（跳过草稿、已发送、已删除）；待定池采用邮件时间 + 24 小时去抖 + 乱序保护 + `max(平均间隔 + 5 天, 7 天)` 静默阈值；多选不同类型新增词对齐「一词只属一类一池」；标签匹配忽略大小写复用原写法；陈旧池允许手动删除；未配密钥或鉴权/余额暂停时不显示「分类中」；手动定类、清正文缓存及 `UIDVALIDITY` 重建均保持单封不重复请求。
