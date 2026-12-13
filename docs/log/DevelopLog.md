@@ -647,3 +647,10 @@ Gmail 登录从桌面回环改成 Android 客户端 + Play 授权。
 
 - `MailDetailPane` 将 `SplitFullscreenButton` 并入右下角操作列（位于编辑按钮之下、整列最下方），同时移除标题区原先为避让右上角全屏按钮预留的右侧额外边距，并把宽屏全屏按钮计入底部滚动留白 `actionClearance`。
 - `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。
+
+## 2026-12-13 15:21
+
+宽屏拖动分界线时冻结详情页标题区测量宽度，与 WebView 保持一致，松手后再一次性重排换行。
+
+- `MailDetailPane.DetailHeaderContent` 复用 `.clipToBounds().holdWidthUntilSettled()`，拖动期间标题按按下前宽度保持排版并按当前栏宽裁切，松手停稳后再重测宽度与高度并同步更新 WebView 顶部占位。
+- `:app:testDebugUnitTest` 与 `:app:installDebug` 全部通过并已安装至真机。

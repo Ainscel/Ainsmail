@@ -233,6 +233,8 @@ private fun DetailHeaderContent(
     Column(
         modifier
             .fillMaxWidth()
+            .clipToBounds()
+            .holdWidthUntilSettled()
             .onGloballyPositioned { coords ->
                 val height = coords.size.height
                 val activeId = currentMailId.value
