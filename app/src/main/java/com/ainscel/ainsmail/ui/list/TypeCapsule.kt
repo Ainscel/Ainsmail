@@ -18,7 +18,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.model.MailType
-import com.ainscel.ainsmail.ui.mailbox.title
+import com.ainscel.ainsmail.ui.title
 import com.ainscel.ainsmail.ui.shell.MailCapsuleHeight
 
 @Composable

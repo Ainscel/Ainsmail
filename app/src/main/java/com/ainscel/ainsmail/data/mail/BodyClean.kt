@@ -1,6 +1,7 @@
 package com.ainscel.ainsmail.data.mail
 
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Comment
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
@@ -9,18 +10,39 @@ import org.jsoup.nodes.TextNode
 internal const val MAIL_PREVIEW_CHARS = 80
 
 private const val IMAGE_PLACEHOLDER = "图片"
+internal const val BLOCKED_IMAGE_CLASS = "ainsmail-img-placeholder"
+internal const val BLOCKED_IMAGE_ATTR = "data-remote-img"
 
-private val KEEP_TAGS = setOf(
-    "p", "br", "h1", "h2", "h3", "h4", "h5", "h6",
-    "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td",
-    "blockquote", "a", "img", "b", "strong", "i", "em", "pre", "code", "span", "div",
+/** 整棵丢掉。这里面是可执行内容、外部文档或媒体插件，不能当成正文留下。 */
+private val DROP_TAGS = setOf(
+    "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet",
+    "template", "svg", "math", "link", "meta", "base", "title",
+    "input", "button", "textarea", "select", "option",
+    "video", "audio", "source", "track",
 )
 
-/** 连可见文字一起丢掉。表单控件属于这一类；表单标签本身展开，留下里面的句子。 */
-private val DROP_TAGS = setOf(
-    "script", "style", "iframe", "frame", "object", "embed", "applet",
-    "noscript", "template", "svg", "math", "link", "meta", "base",
-    "input", "button", "textarea", "select", "option",
+/** 标签本身没有排版作用。展开后留下里面的句子或图片。 */
+private val UNWRAP_TAGS = setOf("form", "label", "noscript", "picture", "canvas")
+
+/** 只影响排版、不发请求的属性。地址类属性另外判断。 */
+private val SAFE_ATTRS = setOf(
+    "style", "title", "dir", "lang", "align", "valign",
+    "width", "height", "bgcolor", "color", "face", "size",
+    "border", "cellpadding", "cellspacing", "colspan", "rowspan", "span",
+    "alt", "start", "type", "nowrap", "target", "class", "id",
+)
+
+/** 行内样式里允许的排版属性。带横线的长写法一并算上，例如 border-top。 */
+private val STYLE_PROPERTIES = setOf(
+    "color", "background", "font", "line-height",
+    "text-align", "text-decoration", "text-indent", "text-transform",
+    "letter-spacing", "word-spacing", "white-space", "word-break", "overflow-wrap",
+    "margin", "padding", "border", "border-collapse", "border-spacing", "border-radius",
+    "width", "min-width", "max-width", "height", "min-height", "max-height",
+    "box-sizing", "box-shadow", "overflow", "opacity",
+    "vertical-align", "display", "flex", "justify-content", "align-items", "gap",
+    "list-style", "float", "clear",
+    "table-layout", "empty-cells", "caption-side",
 )
 
 private val LINK_SYNTAX = Regex("""\[([^\[\]]*)]\([^)]*\)""")
@@ -65,11 +87,11 @@ fun prepareMailBody(html: String?, plain: String?, loadRemoteImages: Boolean = f
     val source = when {
         !html.isNullOrBlank() -> html
         !plain.isNullOrBlank() -> plainTextToHtml(plain)
-        else -> ""
+        else -> return PreparedBody("", "", "")
     }
-    val safe = if (source.isEmpty()) "" else sanitizeMailHtml(source, loadRemoteImages)
-    val markdown = if (safe.isEmpty()) "" else mailHtmlToMarkdown(safe)
-    return PreparedBody(safe, markdown, previewFromMarkdown(markdown))
+    val sanitized = sanitizeDocument(source, loadRemoteImages)
+    val markdown = renderMarkdown(sanitized.body)
+    return PreparedBody(serialize(sanitized), markdown, previewFromMarkdown(markdown))
 }
 
 /** 按空行分段，段内换行变成 br。先转义，避免纯文本被当成标签。 */
@@ -89,21 +111,49 @@ fun plainTextToHtml(text: String): String {
 }
 
 /**
- * 白名单留下段落、标题、列表、表格、引用、链接、图片位置、粗体和斜体。
- * 先按样式删掉藏起来的节点，再剥掉其余标签和属性。
+ * 留下原来的结构和排版（含安全清洗后的 <style>）。只去掉能执行、能发请求，或用样式把词藏起来的部分。
  */
-fun sanitizeMailHtml(html: String, loadRemoteImages: Boolean = false): String {
-    val body = Jsoup.parseBodyFragment(html).body()
-    removeHidden(body)
-    rewriteImages(body, loadRemoteImages)
-    stripTags(body, loadRemoteImages)
-    body.ownerDocument()?.outputSettings()?.prettyPrint(false)
-    return body.html()
-}
+fun sanitizeMailHtml(html: String, loadRemoteImages: Boolean = false): String =
+    serialize(sanitizeDocument(html, loadRemoteImages))
 
 /** 只留段落、链接的可见文字和地址、列表文字、图片替代文字或「图片」。 */
-fun mailHtmlToMarkdown(html: String): String {
-    val body = Jsoup.parseBodyFragment(html).body()
+fun mailHtmlToMarkdown(html: String): String =
+    renderMarkdown(Jsoup.parse(html).body())
+
+private class SanitizedDocument(
+    val stylesCss: String,
+    val body: Element,
+)
+
+private fun sanitizeDocument(html: String, loadRemoteImages: Boolean): SanitizedDocument {
+    val doc = Jsoup.parse(html)
+    val styles = extractSafeStyles(doc)
+    val body = doc.body()
+    removeHidden(body)
+    stripTags(body, loadRemoteImages)
+    rewriteImages(body, loadRemoteImages)
+    return SanitizedDocument(styles, body)
+}
+
+/** 从 <head> 与 <body> 统一提取并清洗 <style>，避免完整 HTML 文档里的样式表被丢弃。 */
+private fun extractSafeStyles(root: Element): String {
+    val cleaned = ArrayList<String>()
+    for (style in root.select("style").toList()) {
+        val safe = sanitizeStylesheet(style.data())
+        if (safe.isNotEmpty()) cleaned.add(safe)
+        style.remove()
+    }
+    return cleaned.joinToString("\n")
+}
+
+private fun serialize(sanitized: SanitizedDocument): String {
+    sanitized.body.ownerDocument()?.outputSettings()?.prettyPrint(false)
+    val bodyHtml = sanitized.body.html()
+    if (sanitized.stylesCss.isEmpty()) return bodyHtml
+    return "<style>${sanitized.stylesCss}</style>$bodyHtml"
+}
+
+private fun renderMarkdown(body: Element): String {
     val builder = StringBuilder()
     renderChildren(body, builder)
     return builder.toString().trim()
@@ -117,18 +167,34 @@ fun previewFromMarkdown(markdown: String): String {
 }
 
 private fun removeHidden(root: Element) {
-    val hidden = ArrayList<Element>()
-    for (element in root.allElements) {
-        if (element === root) continue
-        val style = element.attr("style")
-        val fontHidden = element.normalName() == "font" && element.attr("size").trim() == "0"
-        if (fontHidden || (style.isNotEmpty() && hidesText(style))) hidden.add(element)
-    }
-    for (element in hidden) element.remove()
+    val rootBg = elementBackground(root, declarations(root.attr("style")))
+    removeHiddenChildren(root, rootBg)
 }
 
-private fun hidesText(style: String): Boolean {
-    val declared = declarations(style)
+/** 自顶向下单遍 DFS 透传有效背景色，O(N) 剔除藏字节点，避免逐节点回溯祖先重复解析 style。 */
+private fun removeHiddenChildren(parent: Element, inheritedBg: String?) {
+    var child = parent.firstChild()
+    while (child != null) {
+        val next = child.nextSibling()
+        if (child is Element) {
+            val declared = declarations(child.attr("style"))
+            val effectiveBg = elementBackground(child, declared) ?: inheritedBg
+            if (isHidden(child, declared, effectiveBg)) {
+                child.remove()
+            } else {
+                removeHiddenChildren(child, effectiveBg)
+            }
+        }
+        child = next
+    }
+}
+
+private fun isHidden(
+    element: Element,
+    declared: Map<String, String>,
+    effectiveBg: String?,
+): Boolean {
+    if (element.normalName() == "font" && element.attr("size").trim() == "0") return true
     if (declared["display"] == "none") return true
     val visibility = declared["visibility"]
     if (visibility == "hidden" || visibility == "collapse") return true
@@ -136,11 +202,15 @@ private fun hidesText(style: String): Boolean {
     if (opacity != null && ZERO_NUMBER.matches(opacity.replace(" ", ""))) return true
     val fontSize = declared["font-size"]
     if (fontSize != null && ZERO_FONT.matches(fontSize.replace(" ", ""))) return true
-    val color = declared["color"]?.let(::parseColorToken)
+    val color = declared["color"]?.let(::parseColorToken) ?: parseColor(element.attr("color"))
     if (color == "transparent") return true
-    val background = declared["background-color"]?.let(::parseColorToken)
-        ?: declared["background"]?.let(::colorInBackground)
-    return color != null && background != null && color == background
+    return color != null && effectiveBg != null && color == effectiveBg
+}
+
+private fun elementBackground(element: Element, declared: Map<String, String>): String? {
+    declared["background-color"]?.let(::parseColorToken)?.let { return it }
+    declared["background"]?.let(::colorInBackground)?.let { return it }
+    return parseColor(element.attr("bgcolor"))
 }
 
 private fun declarations(style: String): Map<String, String> {
@@ -212,12 +282,18 @@ private fun rewriteImages(root: Element, loadRemoteImages: Boolean) {
     for (image in root.select("img").toList()) {
         val alt = image.attr("alt").trim().ifEmpty { IMAGE_PLACEHOLDER }
         val src = image.attr("src").trim()
-        if (loadRemoteImages && src.startsWith("https://")) {
-            image.clearAttributes()
-            image.attr("alt", alt)
-            image.attr("src", src)
-        } else {
-            image.replaceWith(TextNode(alt))
+        when {
+            loadRemoteImages && src.startsWith("https://", ignoreCase = true) -> {
+                if (image.attr("alt").isBlank()) image.attr("alt", alt)
+            }
+            !loadRemoteImages && src.startsWith("https://", ignoreCase = true) -> {
+                val placeholder = Element("span")
+                    .addClass(BLOCKED_IMAGE_CLASS)
+                    .attr(BLOCKED_IMAGE_ATTR, "1")
+                    .text(alt)
+                image.replaceWith(placeholder)
+            }
+            else -> image.replaceWith(TextNode(alt))
         }
     }
 }
@@ -226,17 +302,17 @@ private fun stripTags(parent: Element, loadRemoteImages: Boolean) {
     var child = parent.firstChild()
     while (child != null) {
         val next = child.nextSibling()
-        val element = child as? Element
-        if (element != null) {
-            when (element.normalName()) {
-                in DROP_TAGS -> element.remove()
-                in KEEP_TAGS -> {
-                    cleanAttributes(element, loadRemoteImages)
-                    stripTags(element, loadRemoteImages)
+        when (val node = child) {
+            is Comment -> node.remove()
+            is Element -> when (node.normalName()) {
+                in DROP_TAGS -> node.remove()
+                in UNWRAP_TAGS -> {
+                    stripTags(node, loadRemoteImages)
+                    node.unwrap()
                 }
                 else -> {
-                    stripTags(element, loadRemoteImages)
-                    element.unwrap()
+                    cleanAttributes(node, loadRemoteImages)
+                    stripTags(node, loadRemoteImages)
                 }
             }
         }
@@ -245,22 +321,49 @@ private fun stripTags(parent: Element, loadRemoteImages: Boolean) {
 }
 
 private fun cleanAttributes(element: Element, loadRemoteImages: Boolean) {
-    when (element.normalName()) {
-        "a" -> {
-            val href = element.attr("href").trim()
-            element.clearAttributes()
-            if (isSafeHref(href)) element.attr("href", href)
+    val name = element.normalName()
+    for (attr in element.attributes().asList().toList()) {
+        val key = attr.key.lowercase()
+        when {
+            key.startsWith("on") -> element.removeAttr(attr.key)
+            key == "style" -> {
+                val cleaned = sanitizeStyle(attr.value)
+                if (cleaned.isEmpty()) element.removeAttr(attr.key) else element.attr("style", cleaned)
+            }
+            key == "href" && (name == "a" || name == "area") -> {
+                if (!isSafeHref(attr.value.trim())) element.removeAttr(attr.key)
+            }
+            key == "src" && name == "img" -> {
+                val src = attr.value.trim()
+                if (!src.startsWith("https://", ignoreCase = true)) element.removeAttr(attr.key)
+            }
+            key == "href" || key == "src" -> element.removeAttr(attr.key)
+            key == "background" -> {
+                val value = attr.value.trim()
+                if (!(loadRemoteImages && value.startsWith("https://", ignoreCase = true))) element.removeAttr(attr.key)
+            }
+            key !in SAFE_ATTRS -> element.removeAttr(attr.key)
         }
-        "img" -> {
-            val alt = element.attr("alt").trim()
-            val src = element.attr("src").trim()
-            element.clearAttributes()
-            if (alt.isNotEmpty()) element.attr("alt", alt)
-            if (loadRemoteImages && src.startsWith("https://")) element.attr("src", src)
-        }
-        else -> element.clearAttributes()
     }
 }
+
+/** 只留排版声明。带 url、expression、javascript 的值整条丢掉，避免发出请求或走旧式脚本。 */
+private fun sanitizeStyle(style: String): String = declarations(style)
+    .entries
+    .filter { (key, value) -> safeStyleProperty(key) && safeStyleValue(value) }
+    .joinToString(";") { (key, value) -> "$key:$value" }
+
+private fun safeStyleProperty(key: String): Boolean {
+    val name = key
+        .removePrefix("-webkit-")
+        .removePrefix("-moz-")
+        .removePrefix("-ms-")
+        .removePrefix("-o-")
+    if (name == "binding" || name == "behavior") return false
+    return STYLE_PROPERTIES.any { name == it || name.startsWith("$it-") }
+}
+
+private fun safeStyleValue(value: String): Boolean = isSafeCssValue(value)
 
 private fun isSafeHref(href: String): Boolean {
     if (href.isEmpty() || href.any { it.isWhitespace() }) return false
@@ -276,6 +379,7 @@ private fun renderNode(node: Node, builder: StringBuilder) {
     when (node) {
         is TextNode -> appendText(builder, node.text())
         is Element -> when (node.normalName()) {
+            "style", "script", "head", "title", "noscript" -> Unit
             "br" -> builder.append('\n')
             "a" -> renderLink(node, builder)
             "img" -> appendText(builder, node.attr("alt").trim().ifEmpty { IMAGE_PLACEHOLDER })

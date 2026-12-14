@@ -3,19 +3,19 @@ package com.ainscel.ainsmail.data.mail
 import android.util.Log
 import com.ainscel.ainsmail.data.imap.FetchedHeaders
 import com.ainscel.ainsmail.data.imap.ImapConnectResult
+import com.ainscel.ainsmail.data.imap.ImapConnector
 import com.ainscel.ainsmail.data.imap.fetchHeadersAfterUid
 import com.ainscel.ainsmail.data.imap.fetchHeadersSince
 import com.ainscel.ainsmail.data.imap.markSeen
-import com.ainscel.ainsmail.data.imap.openImapStore
 import com.ainscel.ainsmail.data.imap.readHeadersAfterUid
 import com.ainscel.ainsmail.data.imap.resolveRemoteFolders
 import com.ainscel.ainsmail.data.imap.storeSeen
 import com.ainscel.ainsmail.data.imap.storeSupportsIdle
 import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.Section
-import com.ainscel.ainsmail.security.AccountBook
 import jakarta.mail.Folder
 import jakarta.mail.Store
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
@@ -36,7 +36,7 @@ import org.eclipse.angus.mail.imap.IMAPFolder
  * 归档只留在本机，这里不移动服务器上的信。
  */
 class MailLiveSync(
-    private val book: AccountBook,
+    private val connector: ImapConnector,
     private val store: MailLocalStore,
     private val io: CoroutineDispatcher,
 ) {
@@ -51,6 +51,7 @@ class MailLiveSync(
                 if (!cursor.recentSyncDone) continue
                 refreshAccount(accountId, RemoteFolder.Inbox, allowWindow = false)
             }
+            store.sweepTagCatalog()
         }
     }
 
@@ -62,17 +63,29 @@ class MailLiveSync(
         }
     }
 
-    /** 直到调用方取消。服务器没有 IDLE 的账号在这里改成 15 分钟拉同一夹。 */
+    /**
+     * 直到调用方取消。服务器没有 IDLE 的账号在这里改成 15 分钟拉同一夹。
+     * 所有账号完成首轮增量拉取（或首轮连接结束）后触发 [onInitialPullDone]，同一条连接直接进入 IDLE。
+     */
     suspend fun watch(
         accountIds: List<String>,
         section: Section,
         onHint: (FirstSyncOutcome) -> Unit,
+        onInitialPullDone: () -> Unit = {},
     ) {
+        if (accountIds.isEmpty()) {
+            onInitialPullDone()
+            return
+        }
         val folder = idleFolder(section)
+        val remaining = AtomicInteger(accountIds.size)
+        val notifyFirstPull: () -> Unit = {
+            if (remaining.decrementAndGet() == 0) onInitialPullDone()
+        }
         withContext(io) {
             coroutineScope {
                 for (accountId in accountIds) {
-                    launch { watchAccount(accountId, folder, onHint) }
+                    launch { watchAccount(accountId, folder, onHint, notifyFirstPull) }
                 }
             }
         }
@@ -106,11 +119,19 @@ class MailLiveSync(
         accountId: String,
         folder: RemoteFolder,
         onHint: (FirstSyncOutcome) -> Unit,
+        onFirstPullDone: () -> Unit,
     ) {
         val slot = MailSyncGate.slot(accountId)
         var imap: Store? = null
         var idleFolder: IMAPFolder? = null
         var paths: FolderPathCache? = null
+        var firstPullReported = false
+        fun markFirstPullDone() {
+            if (!firstPullReported) {
+                firstPullReported = true
+                onFirstPullDone()
+            }
+        }
         try {
             while (currentCoroutineContext().isActive && !MailSyncGate.isDropped(accountId)) {
                 var idling = false
@@ -149,6 +170,7 @@ class MailLiveSync(
                         }
                     }
                 }
+                markFirstPullDone()
                 if (!currentCoroutineContext().isActive || MailSyncGate.isDropped(accountId)) break
                 if (poll) {
                     closeStore(accountId, imap)
@@ -180,6 +202,7 @@ class MailLiveSync(
                 }
             }
         } finally {
+            markFirstPullDone()
             withContext(NonCancellable) {
                 releaseIdle(slot)
                 closeStore(accountId, imap)
@@ -211,11 +234,13 @@ class MailLiveSync(
                 if (openFolder?.isOpen == true) openFolder.close(false)
                 rebuildFolder(accountId, folder, path, imap)
                 pushSeenOn(imap, accountId, openFolder = null, openFolderName = null)
+                store.sweepTagCatalog()
                 return FirstSyncOutcome.Ok
             }
             saveIncremental(accountId, folder, path, cursor, probed)
             if (cursor.historySyncDone || !allowWindow) {
                 pushSeenOn(imap, accountId, openFolder, folder.name)
+                store.sweepTagCatalog()
                 return FirstSyncOutcome.Ok
             }
         } else if (!allowWindow) {
@@ -224,6 +249,7 @@ class MailLiveSync(
         if (openFolder?.isOpen == true) openFolder.close(false)
         fillWindow(accountId, folder, path, imap)
         pushSeenOn(imap, accountId, openFolder = null, openFolderName = null)
+        store.sweepTagCatalog()
         return FirstSyncOutcome.Ok
     }
 
@@ -408,9 +434,7 @@ class MailLiveSync(
         accountId: String,
         block: suspend (Store) -> FirstSyncOutcome,
     ): FirstSyncOutcome {
-        val credentials = book.credentialsFor(accountId)
-            ?: return FirstSyncOutcome.Failed(accountId, "missing_credentials")
-        return when (val connected = openImapStore(credentials)) {
+        return when (val connected = connector.open(accountId)) {
             is ImapConnectResult.NeedsReauth -> FirstSyncOutcome.NeedsReauth(accountId)
             is ImapConnectResult.Failed -> {
                 Log.w(TAG, "imap_connect account=$accountId reason=${connected.reason}")
@@ -434,12 +458,10 @@ class MailLiveSync(
         }
     }
 
-    private fun ensureStore(existing: Store?, accountId: String): StoreLink {
+    private suspend fun ensureStore(existing: Store?, accountId: String): StoreLink {
         if (existing != null && existing.isConnected) return StoreLink.Open(existing)
         closeStore(accountId, existing)
-        val credentials = book.credentialsFor(accountId)
-            ?: return StoreLink.Halt(FirstSyncOutcome.Failed(accountId, "missing_credentials"))
-        return when (val connected = openImapStore(credentials)) {
+        return when (val connected = connector.open(accountId)) {
             is ImapConnectResult.NeedsReauth -> StoreLink.Halt(FirstSyncOutcome.NeedsReauth(accountId))
             is ImapConnectResult.Failed -> {
                 Log.w(TAG, "imap_connect account=$accountId reason=${connected.reason}")

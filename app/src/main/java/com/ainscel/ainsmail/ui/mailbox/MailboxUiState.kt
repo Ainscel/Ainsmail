@@ -2,11 +2,13 @@ package com.ainscel.ainsmail.ui.mailbox
 
 import androidx.compose.runtime.Immutable
 import com.ainscel.ainsmail.model.Account
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.ReadFilter
 import com.ainscel.ainsmail.model.Section
+import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagPool
 
 /**
@@ -101,19 +103,14 @@ data class AccountUi(
     val avatarFile: String? = null,
 )
 
-/** 详情这一帧怎么显示正文。等待时列表不受影响。 */
-@Immutable
-sealed interface DetailReading {
-    data object Waiting : DetailReading
-    data class Markdown(val text: String) : DetailReading
-}
-
+/** 详情页信头结构信息。正文加载与 WebView 交接由阅读器独立管理。 */
 @Immutable
 data class MailDetailUi(
     val subject: String,
     val fromName: String,
     val metaLine: String,
-    val reading: DetailReading,
+    val isSample: Boolean = false,
+    val sampleBody: String? = null,
 )
 
 sealed interface MailboxIntent {
@@ -125,6 +122,7 @@ sealed interface MailboxIntent {
     data object EnterMultiSelect : MailboxIntent
     data object ExitMultiSelect : MailboxIntent
     data class ToggleSelected(val id: String) : MailboxIntent
+    data class MarkMailRead(val id: String) : MailboxIntent
     data object MarkVisibleRead : MailboxIntent
     data object DeleteSelected : MailboxIntent
     data class DeleteMail(val id: String) : MailboxIntent
@@ -135,12 +133,19 @@ sealed interface MailboxIntent {
     data object Undo : MailboxIntent
     data class UseRealAccounts(val accounts: List<Account>) : MailboxIntent
     data class ReplaceAccounts(val accounts: List<Account>) : MailboxIntent
-    data class RestoreSamples(val accounts: List<Account>, val mails: List<Mail>) : MailboxIntent
+    data class RestoreSamples(
+        val accounts: List<Account>,
+        val mails: List<Mail>,
+        val catalog: TagCatalog,
+    ) : MailboxIntent
     /** 本地库 Flow 推送的邮件头；不改筛选与多选。 */
     data class ReplaceMails(val mails: List<Mail>) : MailboxIntent
+    /** 本地库 Flow 推送的全局标签池；若当前筛选含已删除标签则自动收起该筛选项。 */
+    data class ReplaceCatalog(val catalog: TagCatalog) : MailboxIntent
     data class ReportNeedsReauth(val accountId: String) : MailboxIntent
     data class ClearReauth(val accountId: String) : MailboxIntent
     data object ReportSyncFailed : MailboxIntent
+    data class ReportClassificationHalted(val reason: HaltReason) : MailboxIntent
 }
 
 enum class AddTagResult {

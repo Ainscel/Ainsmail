@@ -8,8 +8,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [MailHeaderEntity::class, FolderSyncCursorEntity::class],
-    version = 4,
+    entities = [
+        MailHeaderEntity::class,
+        FolderSyncCursorEntity::class,
+        TagWordEntity::class,
+        AppMetaEntity::class,
+    ],
+    version = 5,
     exportSchema = false,
 )
 abstract class MailDatabase : RoomDatabase() {
@@ -25,7 +30,12 @@ abstract class MailDatabase : RoomDatabase() {
                     context.applicationContext,
                     MailDatabase::class.java,
                     "ainsmail-mail.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
+                ).addMigrations(
+                    MIGRATION_1_2,
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                ).build().also { instance = it }
             }
         }
     }
@@ -74,5 +84,33 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
         db.execSQL("ALTER TABLE mail_headers ADD COLUMN bodyRelativePath TEXT NOT NULL DEFAULT ''")
         db.execSQL("ALTER TABLE mail_headers ADD COLUMN bodyProcessedAt INTEGER")
         db.execSQL("ALTER TABLE mail_headers ADD COLUMN preview TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+/** 补分类状态列，新建全局标签池表与初始化元数据表。 */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE mail_headers ADD COLUMN classificationState INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS tag_words (
+                normalizedName TEXT NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL,
+                typeName TEXT NOT NULL,
+                poolName TEXT NOT NULL,
+                lastUsedAt INTEGER NOT NULL,
+                pendingCount INTEGER NOT NULL,
+                avgIntervalMs INTEGER
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT NOT NULL PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 }

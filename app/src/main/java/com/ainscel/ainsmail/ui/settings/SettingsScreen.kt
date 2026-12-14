@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ainscel.ainsmail.R
+import com.ainscel.ainsmail.data.prefs.AiPreferences
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.security.AccountBook
@@ -44,9 +45,12 @@ fun SettingsSectionPane(
     book: AccountBook,
     secrets: SecretStore,
     display: DisplayPreferences,
+    aiPrefs: AiPreferences,
+    tagPort: TagSettingsPort,
     accounts: List<Account>,
     reauthAccountIds: Set<String>,
     onRelogin: (Account) -> Unit,
+    onClearMailCache: suspend () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -71,7 +75,7 @@ fun SettingsSectionPane(
             )
         }
         SettingsSection.Secrets -> {
-            val model = viewModel<SecretsViewModel>(factory = SecretsViewModel.factory(secrets))
+            val model = viewModel<SecretsViewModel>(factory = SecretsViewModel.factory(secrets, aiPrefs))
             SecretsSettings(
                 state = model.state,
                 onEdit = model::onEdit,
@@ -85,16 +89,47 @@ fun SettingsSectionPane(
         SettingsSection.Display -> {
             val badge by display.accountBadge.collectAsState()
             val weekDate by display.weekDateStyle.collectAsState()
+            val remoteImages by display.remoteImageStyle.collectAsState()
             DisplaySettings(
                 badgeStyle = badge,
                 onBadge = display::setAccountBadge,
                 weekDate = weekDate,
                 onWeekDate = display::setWeekDateStyle,
+                remoteImages = remoteImages,
+                onRemoteImages = display::setRemoteImageStyle,
                 title = title,
                 onBack = onBack,
                 modifier = modifier,
             )
         }
+        SettingsSection.Tags -> {
+            val model = viewModel<TagSettingsViewModel>(factory = TagSettingsViewModel.factory(tagPort))
+            TagSettings(
+                state = model.state,
+                onSelectType = model::selectType,
+                onSetCollectionEnabled = model::setCollectionEnabled,
+                onSelectCollectionScheme = model::selectCollectionScheme,
+                onRunBootstrap = model::runBootstrap,
+                onRunBackfill = model::runBackfill,
+                onRunRetag = model::runRetag,
+                onRunOrganize = model::runOrganize,
+                onOpenAddDialog = model::openAddDialog,
+                onDismissAddDialog = model::dismissAddDialog,
+                onConfirmAddWord = model::addWord,
+                onClearAddError = model::clearAddError,
+                onDeleteWord = model::deleteWord,
+                claimNotice = model::claimNoticeTick,
+                title = title,
+                onBack = onBack,
+                modifier = modifier,
+            )
+        }
+        SettingsSection.Storage -> StorageSettings(
+            title = title,
+            onClear = onClearMailCache,
+            onBack = onBack,
+            modifier = modifier,
+        )
         SettingsSection.Notifications,
         SettingsSection.Privacy,
         -> EmptySettingsSection(title = title, onBack = onBack, modifier = modifier)
@@ -165,6 +200,14 @@ private fun SecretsSettings(
                 ) {
                     Text(stringResource(R.string.settings_save))
                 }
+                DeepSeekTuningAndUsage(
+                    concurrency = state.concurrency,
+                    onConcurrencyChange = { onEdit(SecretsEdit.Concurrency(it)) },
+                    autoClassifyLimit = state.autoClassifyLimit,
+                    onAutoClassifyLimitChange = { onEdit(SecretsEdit.AutoClassifyLimit(it)) },
+                    tokenUsage = state.tokenUsage,
+                    onResetTokenUsage = { onEdit(SecretsEdit.ResetTokenUsage) },
+                )
             }
             SnackbarHost(
                 hostState = snackbarHostState,

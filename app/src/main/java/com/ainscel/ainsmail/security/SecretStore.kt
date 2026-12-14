@@ -3,6 +3,10 @@ package com.ainscel.ainsmail.security
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.serialization.SerializationException
 import java.io.File
 import java.security.GeneralSecurityException
@@ -24,6 +28,13 @@ class SecretStore(context: Context) {
     private val keyStore: KeyStore by lazy {
         KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
     }
+    private val secretsChangedFlow = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /** 全局密钥或模型名落盘成功后触发，通知分类管道即时重载配置。 */
+    val secretsChanged: SharedFlow<Unit> = secretsChangedFlow.asSharedFlow()
 
     fun read(): SecretRead = when (val loaded = load()) {
         is Loaded.Ok -> SecretRead.Ok(loaded.document.toSecrets())
@@ -46,6 +57,7 @@ class SecretStore(context: Context) {
                 is Loaded.Unreadable -> throw loaded.cause
             }
             persist(current.replacingSecrets(secrets))
+            secretsChangedFlow.tryEmit(Unit)
         }
     }
 
@@ -153,6 +165,14 @@ class SecretStore(context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private val gates = HashMap<String, Any>()
+
+        @Volatile
+        private var sharedInstance: SecretStore? = null
+
+        fun shared(context: Context): SecretStore =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: SecretStore(context.applicationContext).also { sharedInstance = it }
+            }
 
         private fun gateFor(path: String): Any = synchronized(gates) {
             gates.getOrPut(path) { Any() }

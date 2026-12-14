@@ -19,7 +19,7 @@ sealed interface AccountDirectory {
 }
 
 sealed interface AccountWrite {
-    data class Saved(val id: String) : AccountWrite
+    data class Saved(val id: String, val updatedExisting: Boolean = false) : AccountWrite
     data object Duplicate : AccountWrite
     data object InvalidAddress : AccountWrite
     data object BlankCode : AccountWrite
@@ -209,7 +209,7 @@ class AccountBook(
         val next = records.map { record ->
             if (record.id != existing.id) record else copy(record, name)
         }
-        return write(next, existing.id)
+        return write(next, existing.id, updatedExisting = true)
     }
 
     private fun insert(
@@ -250,13 +250,17 @@ class AccountBook(
     }
 
     /** 调用方须已持有 [lock]。写失败时先回到改之前的记录，再按磁盘结果刷新。 */
-    private fun write(next: List<AccountRecord>, savedId: String): AccountWrite {
+    private fun write(
+        next: List<AccountRecord>,
+        savedId: String,
+        updatedExisting: Boolean = false,
+    ): AccountWrite {
         val previous = records
         records = next
         return try {
             store.writeAccounts(records)
             publish()
-            AccountWrite.Saved(savedId)
+            AccountWrite.Saved(savedId, updatedExisting = updatedExisting)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             records = previous
             throw cancelled
@@ -293,6 +297,17 @@ class AccountBook(
     private fun deleteAvatar(relative: String?) {
         if (relative == null) return
         filesDir.resolveInside(relative)?.delete()
+    }
+
+    companion object {
+        @Volatile
+        private var sharedInstance: AccountBook? = null
+
+        /** 进程内唯一账号簿，避免配置变更或授权返回重建 Activity 后与 ViewModel 分裂。 */
+        fun shared(context: Context, store: SecretStore = SecretStore.shared(context)): AccountBook =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: AccountBook(context.applicationContext, store).also { sharedInstance = it }
+            }
     }
 }
 

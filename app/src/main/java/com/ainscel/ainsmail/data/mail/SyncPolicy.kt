@@ -57,7 +57,7 @@ fun normalizeMessageId(raw: String?): String {
 fun preservationFallback(fromAddress: String, subject: String, timeMillis: Long): String =
     fromAddress.trim().lowercase() + "\u001f" + subject.trim() + "\u001f" + timeMillis
 
-/** UID 失效前从库里抄出来的本机标记。 */
+/** UID 失效前从库里抄出来的本机标记（含归档、已读、分类与标签）。 */
 data class PreservedLocal(
     val messageId: String,
     val fallbackKey: String,
@@ -66,6 +66,9 @@ data class PreservedLocal(
     val archived: Boolean,
     val locallyDeleted: Boolean,
     val seenPending: Boolean,
+    val typeName: String?,
+    val tagNamesCsv: String,
+    val classificationState: Int,
     val row: MailHeaderEntity,
 )
 
@@ -82,11 +85,16 @@ fun MailHeaderEntity.toPreserved(): PreservedLocal = PreservedLocal(
     archived = archived,
     locallyDeleted = locallyDeleted,
     seenPending = seenPending,
+    typeName = typeName,
+    tagNamesCsv = tagNamesCsv,
+    classificationState = classificationState,
     row = this,
 )
 
 /**
  * 新窗口里的信套回本机标记。
+ * 有 Message-ID 时只按它配对。两边都有 ID 且不同，就是另一封，不用发件人、主题和时间去撞。
+ * 这一封没有 Message-ID 时，才用这三项兜底。
  * 窗口里没再出现、UID 也没被占用、并且归档或本机删除过的信留在 [RebuiltHeaders.kept]，UID 改成负数。
  */
 fun reapplyPreserved(
@@ -101,8 +109,12 @@ fun reapplyPreserved(
     }
     val used = HashSet<PreservedLocal>()
     val synced = incoming.map { row ->
-        val match = row.messageId.takeIf { it.isNotBlank() }?.let(byMessage::get)
-            ?: byFallback[preservationFallback(row.fromAddress, row.subject, row.timeMillis)]
+        val messageId = normalizeMessageId(row.messageId)
+        val match = if (messageId.isNotBlank()) {
+            byMessage[messageId]
+        } else {
+            byFallback[preservationFallback(row.fromAddress, row.subject, row.timeMillis)]
+        }
         if (match == null || !used.add(match)) {
             row
         } else {
@@ -111,6 +123,9 @@ fun reapplyPreserved(
                 archived = match.archived,
                 locallyDeleted = match.locallyDeleted,
                 seenPending = match.seenPending,
+                typeName = match.typeName,
+                tagNamesCsv = match.tagNamesCsv,
+                classificationState = match.classificationState,
             )
         }
     }

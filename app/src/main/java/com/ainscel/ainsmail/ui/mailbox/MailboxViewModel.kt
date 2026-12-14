@@ -5,28 +5,30 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.ainscel.ainsmail.data.prefs.DisplayPreferences
 import com.ainscel.ainsmail.model.Account
 import com.ainscel.ainsmail.model.AccountBadgeStyle
-import com.ainscel.ainsmail.model.WeekDateStyle
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
+import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.TagCatalog
+import com.ainscel.ainsmail.model.WeekDateStyle
 import com.ainscel.ainsmail.security.AccountBook
 import com.ainscel.ainsmail.security.AccountDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -39,20 +41,54 @@ sealed interface MailboxSyncHint {
     data class Failed(override val accountId: String) : MailboxSyncHint
 }
 
-/** 正文清洗由组合根接上。本类不引用数据库和 IMAP。 */
+/** 后台正文洗涤控制口。正文读取与展示由独立的阅读器管理。 */
 class BodyWash(
     val attach: (CoroutineScope) -> Unit,
     val resume: (onNeedsReauth: (String) -> Unit) -> Unit,
     val pause: () -> Unit,
     val stop: () -> Unit,
-    val prioritize: (String) -> Unit,
-    val readMarkdown: suspend (String) -> String?,
+)
+
+/** 后台分类管道向邮箱 ViewModel 暴露的精简状态。 */
+data class MailClassifyState(
+    val active: Boolean = false,
+    val parkedMailIds: Set<String> = emptySet(),
+    val autoClassifyLimit: Int = 0,
+)
+
+/** 后台模型分类控制口，不把 DeepSeek 或分类管道实现泄漏进 ViewModel。 */
+class MailClassifyPort(
+    val state: Flow<MailClassifyState>,
+    val attach: (CoroutineScope) -> Unit,
+    val resume: (onHalted: (HaltReason) -> Unit) -> Unit,
+    val setOnline: (Boolean) -> Unit,
+    val pause: () -> Unit,
+    val stop: () -> Unit,
 )
 
 /** 首拉结果。失败的账号不在 [readyIds] 里，这一轮不进入保活。 */
 data class InitialSyncResult(
     val hints: List<MailboxSyncHint>,
     val readyIds: List<String>,
+)
+
+/** 本地邮件与词表持久化端口，不把 Room / DAO 泄漏进 ViewModel。 */
+class MailboxStorePort(
+    val observeMails: () -> Flow<List<Mail>>,
+    val observeCatalog: () -> Flow<TagCatalog>,
+    val initTagCatalog: suspend () -> Unit,
+    val persistMails: suspend (List<Mail>) -> Unit,
+    val persistMailTypes: suspend (List<String>, MailType) -> Unit,
+    val persistManualTag: suspend (List<String>, String) -> Boolean,
+    val clearStoredMail: suspend () -> Unit,
+)
+
+/** 同步、保活与账号清库端口，不把 IMAP 类型泄漏进 ViewModel。 */
+class MailboxSyncPort(
+    val syncAccounts: suspend (List<String>) -> InitialSyncResult,
+    val watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit, () -> Unit) -> Unit,
+    val pushSeen: suspend (List<String>) -> Unit,
+    val forgetAccounts: suspend (List<String>) -> Unit,
 )
 
 /**
@@ -63,22 +99,21 @@ data class InitialSyncResult(
 class MailboxViewModel(
     private val sampleAccounts: List<Account>,
     private val sampleMails: List<Mail>,
-    catalog: TagCatalog,
+    private val sampleCatalog: TagCatalog,
     private val book: AccountBook,
-    private val observeMails: () -> Flow<List<Mail>>,
-    private val syncAccounts: suspend (List<String>) -> InitialSyncResult,
-    private val watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit) -> Unit,
-    private val pushSeen: suspend (List<String>) -> Unit,
-    private val persistMails: suspend (List<Mail>) -> Unit,
-    private val forgetAccounts: suspend (List<String>) -> Unit,
+    private val store: MailboxStorePort,
+    private val sync: MailboxSyncPort,
     private val bodyWash: BodyWash,
+    private val classifyPort: MailClassifyPort,
     private val display: DisplayPreferences,
     private val io: CoroutineDispatcher,
 ) : ViewModel() {
     private var showingSamples = true
     private var syncedAccountIds: Set<String> = emptySet()
-    /** 已写库、库快照还没跟上的三个本机标记。 */
+    /** 已写库、库快照还没跟上的局部本机改动。 */
     private val pendingLocal = LinkedHashMap<String, LocalFlags>()
+    /** 所有本地写库严格按用户意图顺序串行提交，避免并发乱序反盖。 */
+    private val writeQueue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     /** 清库还没结束时，不要另开一轮首拉。 */
     private var forgetting = false
     private var forgetGeneration = 0
@@ -86,11 +121,18 @@ class MailboxViewModel(
     private var online = false
     private var snapshotPaused = false
     private var heldSnapshot: List<Mail>? = null
+    private var heldCatalog: TagCatalog? = null
+    private var pendingClassifyRestyle = false
+    private var classifyState = MailClassifyState()
+    private var lastDbMails: List<Mail>? = null
+    private var lastDbCatalog: TagCatalog? = null
+    private var lastSnapshotAppliedAt = 0L
+    private var coalesceJob: Job? = null
     private val initiallySynced = HashSet<String>()
     private var session = MailboxSession(
         accounts = sampleAccounts,
         mails = sampleMails,
-        catalog = catalog,
+        catalog = sampleCatalog,
     )
     private val initialNow = System.currentTimeMillis()
     /** 行上的时间文字按这一分钟生成。同一分钟里内容没变就不再格式化。 */
@@ -106,15 +148,36 @@ class MailboxViewModel(
         weekDate = weekDateStyle,
     )
     private var observeJob: Job? = null
+    private var catalogJob: Job? = null
     private var watchJob: Job? = null
-    private var openJob: Job? = null
-    private var openedId by mutableStateOf<String?>(null)
-    private var openedReading by mutableStateOf<DetailReading>(DetailReading.Waiting)
+    private var watchGeneration = 0
     /** 上一轮保活退出并关掉连接之后，下一轮才开始。 */
     private val watchLock = Mutex()
 
     init {
         bodyWash.attach(viewModelScope)
+        classifyPort.attach(viewModelScope)
+        viewModelScope.launch {
+            classifyPort.state.collect { next ->
+                if (next == classifyState) return@collect
+                classifyState = next
+                if (showingSamples) return@collect
+                if (snapshotPaused) {
+                    pendingClassifyRestyle = true
+                } else {
+                    publish(session, restyleRows = true)
+                }
+            }
+        }
+        viewModelScope.launch(io) {
+            for (task in writeQueue) task()
+        }
+        viewModelScope.launch(io) {
+            runCatching { store.initTagCatalog() }.onFailure { error ->
+                if (error is CancellationException) throw error
+                Log.w("AinsmailSync", "init_tags ${error.javaClass.simpleName}: ${error.message}")
+            }
+        }
         viewModelScope.launch {
             display.accountBadge.collect { style ->
                 if (style == badgeStyle) return@collect
@@ -154,21 +217,42 @@ class MailboxViewModel(
     var reauthAccountIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /** 手动刷新是否正在进行。供顶部刷新按钮与后续下拉刷新共用，只在叶子按钮读取。 */
+    var refreshing by mutableStateOf(false)
+        private set
+
     /** 正文只订阅信件本身的变化，筛选和多选不带动正文重组。 */
     private var contentEpoch by mutableIntStateOf(0)
 
     fun onIntent(intent: MailboxIntent): AddTagResult? {
-        val outcome = reduce(session, intent, System.nanoTime())
+        val now = System.currentTimeMillis()
+        val outcome = reduce(session, intent, System.nanoTime(), now)
         val previous = session
         session = outcome.session
         if (session != previous) {
             publish(previous)
-            if (intent.writesLocalMail()) persistLocal(previous, session)
-            if (intent is MailboxIntent.ClearReauth && !showingSamples) {
-                startRealMailPipeline(session.accounts.map { it.id })
+            when {
+                intent.writesLocalMail() -> persistLocal(previous, session)
+                intent is MailboxIntent.SetType -> persistTypeChange(previous, session, intent.type)
+                intent is MailboxIntent.AddTag && outcome.tagResult == AddTagResult.Added ->
+                    persistTagAddition(previous, session, intent.name)
             }
         }
         return outcome.tagResult
+    }
+
+    /** 同邮箱重新登录写入新凭证后调用：清过期标记并重新启动拉信（哪怕之前是 Failed 而非 NeedsReauth）。 */
+    fun onCredentialsUpdated(accountId: String) {
+        onIntent(MailboxIntent.ClearReauth(accountId))
+        if (!showingSamples) {
+            startRealMailPipeline(session.accounts.map { it.id })
+        }
+    }
+
+    /** 手动触发一次当前范围刷新：重试未首拉成功的账号，并对已就绪账号拉取最新增量。 */
+    fun refresh() {
+        if (showingSamples || forgetting || !foreground || !online || refreshing) return
+        restartWatch(forceRefresh = true)
     }
 
     /** 调用方声明为 `() -> Unit` 时用这个，变更仍然只走 [onIntent]。 */
@@ -180,7 +264,13 @@ class MailboxViewModel(
     fun setForeground(foreground: Boolean) {
         if (this.foreground == foreground) return
         this.foreground = foreground
-        if (foreground) resumeBody() else bodyWash.pause()
+        if (foreground) {
+            resumeBody()
+            resumeClassification()
+        } else {
+            bodyWash.pause()
+            classifyPort.pause()
+        }
         restartWatch()
     }
 
@@ -188,6 +278,7 @@ class MailboxViewModel(
     fun setOnline(online: Boolean) {
         if (this.online == online) return
         this.online = online
+        classifyPort.setOnline(online)
         restartWatch()
     }
 
@@ -199,10 +290,33 @@ class MailboxViewModel(
         if (snapshotPaused == paused) return
         snapshotPaused = paused
         if (paused) return
-        val step = nextSnapshot(paused = false, held = heldSnapshot, incoming = null)
-        heldSnapshot = step.held
-        val apply = step.apply ?: return
-        if (!showingSamples) applySnapshot(apply)
+        coalesceJob?.cancel()
+        coalesceJob = null
+        val catalogStep = nextSnapshot(paused = false, held = heldCatalog, incoming = null)
+        heldCatalog = catalogStep.held
+        val mailStep = nextSnapshot(paused = false, held = heldSnapshot, incoming = null)
+        heldSnapshot = mailStep.held
+        if (showingSamples) return
+        val nextCatalog = catalogStep.apply
+        val nextMails = mailStep.apply
+        val restyleClassify = pendingClassifyRestyle
+        pendingClassifyRestyle = false
+        if (nextCatalog == null && nextMails == null) {
+            if (restyleClassify) publish(session, restyleRows = true)
+            return
+        }
+        val previous = session
+        var current = session
+        if (nextCatalog != null) {
+            current = reduce(current, MailboxIntent.ReplaceCatalog(nextCatalog), System.nanoTime()).session
+        }
+        if (nextMails != null) {
+            lastSnapshotAppliedAt = System.currentTimeMillis()
+            val merged = mergeSnapshot(pendingLocal, nextMails, current.mails)
+            current = reduce(current, MailboxIntent.ReplaceMails(merged), System.nanoTime()).session
+        }
+        session = current
+        if (session != previous || restyleClassify) publish(previous, restyleRows = restyleClassify)
     }
 
     /**
@@ -211,42 +325,16 @@ class MailboxViewModel(
      */
     fun detail(id: String): MailDetailUi? {
         contentEpoch
-        val structural = session.detailOf(id, System.currentTimeMillis(), weekDateStyle) ?: return null
-        if (showingSamples) return structural
-        val reading = if (openedId == id) openedReading else DetailReading.Waiting
-        return structural.copy(reading = reading)
+        return session.detailOf(id, System.currentTimeMillis(), weekDateStyle, isSample = showingSamples)
     }
 
-    /**
-     * 打开一封真信。已经洗好就读 Markdown；还没有就把这一封插到队首，内容区保持等待。
-     */
-    fun onMailOpened(id: String) {
-        if (showingSamples) return
-        if (openedId == id && (openJob?.isActive == true || openedReading is DetailReading.Markdown)) return
-        openedId = id
-        openedReading = DetailReading.Waiting
-        openJob?.cancel()
-        openJob = viewModelScope.launch {
-            val ready = session.mails.find { it.id == id }?.bodyReady == true
-            if (!ready) {
-                bodyWash.prioritize(id)
-                snapshotFlow {
-                    contentEpoch
-                    session.mails.find { it.id == id }?.bodyReady == true
-                }.first { it }
-            }
-            if (openedId != id || !currentCoroutineContext().isActive) return@launch
-            val text = try {
-                bodyWash.readMarkdown(id).orEmpty()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w("AinsmailBody", "read id=$id ${error.javaClass.simpleName}")
-                return@launch
-            }
-            if (openedId != id) return@launch
-            openedReading = DetailReading.Markdown(text)
-        }
+    /** 供阅读器查询当前邮件的洗好状态与所属账号，不暴露整份会话。 */
+    fun findMail(id: String): Mail? = session.mails.find { it.id == id }
+
+    /** 删掉本机已下载的正文并恢复后台洗涤。列表和账号留着。 */
+    suspend fun clearMailCache() {
+        store.clearStoredMail()
+        if (!showingSamples) resumeBody()
     }
 
     /** 在组合里调用。和 [detail] 用同一次订阅。 */
@@ -265,13 +353,16 @@ class MailboxViewModel(
         when {
             saved.isEmpty() -> {
                 if (!showingSamples) {
-                showingSamples = true
-                syncedAccountIds = emptySet()
-                initiallySynced.clear()
-                heldSnapshot = null
-                pendingLocal.clear()
-                stopRealMailPipeline()
-                    onIntent(MailboxIntent.RestoreSamples(sampleAccounts, sampleMails))
+                    showingSamples = true
+                    syncedAccountIds = emptySet()
+                    initiallySynced.clear()
+                    heldSnapshot = null
+                    heldCatalog = null
+                    lastDbMails = null
+                    lastDbCatalog = null
+                    pendingLocal.clear()
+                    stopRealMailPipeline()
+                    onIntent(MailboxIntent.RestoreSamples(sampleAccounts, sampleMails, sampleCatalog))
                 }
             }
             showingSamples -> {
@@ -302,7 +393,7 @@ class MailboxViewModel(
         syncedAccountIds = nextIds.toSet()
         viewModelScope.launch {
             try {
-                forgetAccounts(removed)
+                sync.forgetAccounts(removed)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -321,24 +412,41 @@ class MailboxViewModel(
         if (forgetting) return
         if (observeJob == null) {
             observeJob = viewModelScope.launch {
-                observeMails().collectLatest { mails ->
+                store.observeMails().collectLatest { mails ->
                     if (showingSamples) return@collectLatest
+                    lastDbMails = mails
                     onDatabaseMails(mails)
                 }
             }
         }
-        if (foreground) resumeBody()
+        if (catalogJob == null) {
+            catalogJob = viewModelScope.launch {
+                store.observeCatalog().collectLatest { catalog ->
+                    if (showingSamples) return@collectLatest
+                    lastDbCatalog = catalog
+                    onDatabaseCatalog(catalog)
+                }
+            }
+        }
+        if (foreground) {
+            resumeBody()
+            resumeClassification()
+        }
         restartWatch()
     }
 
     private fun stopRealMailPipeline() {
+        coalesceJob?.cancel()
+        coalesceJob = null
         observeJob?.cancel()
         observeJob = null
+        catalogJob?.cancel()
+        catalogJob = null
         watchJob?.cancel()
         watchJob = null
-        openJob?.cancel()
-        openJob = null
+        pendingClassifyRestyle = false
         bodyWash.stop()
+        classifyPort.stop()
     }
 
     private fun resumeBody() {
@@ -348,26 +456,53 @@ class MailboxViewModel(
         }
     }
 
-    private fun restartWatch() {
+    private fun resumeClassification() {
+        if (showingSamples || !foreground) return
+        classifyPort.setOnline(online)
+        classifyPort.resume { reason ->
+            viewModelScope.launch {
+                onIntent(MailboxIntent.ReportClassificationHalted(reason))
+            }
+        }
+    }
+
+    private fun restartWatch(forceRefresh: Boolean = false) {
         watchJob?.cancel()
+        val generation = ++watchGeneration
+        refreshing = forceRefresh
         watchJob = viewModelScope.launch {
-            watchLock.withLock {
-                if (showingSamples || forgetting || !foreground) return@withLock
-                val ids = scopeIds()
-                val section = session.section
-                val unchecked = ids.filter { it !in initiallySynced }
-                if (unchecked.isNotEmpty()) {
-                    if (!online) return@withLock
-                    val result = syncAccounts(unchecked)
-                    showHints(result.hints)
-                    initiallySynced.addAll(result.readyIds)
+            try {
+                watchLock.withLock {
+                    if (showingSamples || forgetting || !foreground) return@withLock
+                    val ids = scopeIds()
+                    val section = session.section
+                    val unchecked = ids.filter { it !in initiallySynced }
+                    if (unchecked.isNotEmpty()) {
+                        if (!online) return@withLock
+                        val result = sync.syncAccounts(unchecked)
+                        showHints(result.hints)
+                        initiallySynced.addAll(result.readyIds)
+                    }
+                    if (!foreground || !online || showingSamples || !currentCoroutineContext().isActive) {
+                        return@withLock
+                    }
+                    val ready = ids.filter { it in initiallySynced }
+                    if (ready.isEmpty()) return@withLock
+                    sync.watchScope(
+                        ready,
+                        section,
+                        { hint -> viewModelScope.launch { showHints(listOf(hint)) } },
+                        {
+                            if (forceRefresh) {
+                                viewModelScope.launch {
+                                    if (generation == watchGeneration) refreshing = false
+                                }
+                            }
+                        },
+                    )
                 }
-                if (!foreground || !online || showingSamples || !currentCoroutineContext().isActive) return@withLock
-                val ready = ids.filter { it in initiallySynced }
-                if (ready.isEmpty()) return@withLock
-                watchScope(ready, section) { hint ->
-                    viewModelScope.launch { showHints(listOf(hint)) }
-                }
+            } finally {
+                if (forceRefresh && generation == watchGeneration) refreshing = false
             }
         }
     }
@@ -392,7 +527,40 @@ class MailboxViewModel(
         val step = nextSnapshot(snapshotPaused, heldSnapshot, mails)
         heldSnapshot = step.held
         val apply = step.apply ?: return
-        applySnapshot(apply)
+        scheduleSnapshotApply(apply)
+    }
+
+    private fun onDatabaseCatalog(catalog: TagCatalog) {
+        val step = nextSnapshot(snapshotPaused, heldCatalog, catalog)
+        heldCatalog = step.held
+        val apply = step.apply ?: return
+        onIntent(MailboxIntent.ReplaceCatalog(apply))
+    }
+
+    /**
+     * 静止看列表时：首份快照零延迟上屏，100ms 内的连续突发写入合批成一次列表发布，
+     * 既不拖慢首封预览，又避免多封快洗连刷触发高频整表重组。
+     */
+    private fun scheduleSnapshotApply(mails: List<Mail>) {
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastSnapshotAppliedAt
+        if (coalesceJob == null && elapsed >= SNAPSHOT_COALESCE_MS) {
+            lastSnapshotAppliedAt = now
+            applySnapshot(mails)
+            return
+        }
+        heldSnapshot = mails
+        if (coalesceJob?.isActive == true) return
+        val waitMs = (SNAPSHOT_COALESCE_MS - elapsed).coerceIn(16L, SNAPSHOT_COALESCE_MS)
+        coalesceJob = viewModelScope.launch {
+            delay(waitMs)
+            coalesceJob = null
+            if (showingSamples || snapshotPaused) return@launch
+            val latest = heldSnapshot ?: return@launch
+            heldSnapshot = null
+            lastSnapshotAppliedAt = System.currentTimeMillis()
+            applySnapshot(latest)
+        }
     }
 
     private fun applySnapshot(mails: List<Mail>) {
@@ -405,29 +573,133 @@ class MailboxViewModel(
 
     private fun persistLocal(previous: MailboxSession, next: MailboxSession) {
         if (showingSamples) return
-        val previousById = HashMap<String, Mail>(previous.mails.size)
-        for (mail in previous.mails) previousById.putIfAbsent(mail.id, mail)
+        val previousById = previous.mails.indexById()
         val changed = ArrayList<Mail>()
         for (mail in next.mails) {
             if (previousById[mail.id] != mail) changed.add(mail)
         }
         if (changed.isEmpty()) return
-        for (mail in changed) pendingLocal[mail.id] = mail.localFlags()
+        val expectedById = HashMap<String, LocalFlags>(changed.size)
+        for (mail in changed) {
+            val flags = mail.localFlags()
+            expectedById[mail.id] = flags
+            recordPending(mail.id, flags)
+        }
         val readAccounts = ArrayList<String>()
         for (mail in changed) {
             val prior = previousById[mail.id] ?: continue
             if (prior.unread && !mail.unread) readAccounts.add(mail.accountId)
         }
-        viewModelScope.launch(io) {
-            try {
-                persistMails(changed)
-                if (readAccounts.isNotEmpty()) pushSeen(readAccounts.distinct())
+        val accountsToPush = readAccounts.distinct()
+        enqueueWrite {
+            val saved = try {
+                store.persistMails(changed)
+                true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.w("AinsmailSync", "persist_local ${error.javaClass.simpleName}: ${error.message}")
+                rollbackPending(expectedById, restoreCatalog = false)
+                false
+            }
+            if (saved && accountsToPush.isNotEmpty()) {
+                // 网络回写独立派发，绝不占用本地串行写库队列。
+                viewModelScope.launch(io) {
+                    try {
+                        sync.pushSeen(accountsToPush)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        Log.w("AinsmailSync", "push_seen ${error.javaClass.simpleName}: ${error.message}")
+                    }
+                }
             }
         }
+    }
+
+    private fun persistTypeChange(previous: MailboxSession, next: MailboxSession, type: MailType) {
+        if (showingSamples) return
+        val previousById = previous.mails.indexById()
+        val changedIds = ArrayList<String>()
+        val expectedById = HashMap<String, LocalFlags>()
+        for (mail in next.mails) {
+            if (previousById[mail.id]?.type != mail.type) {
+                changedIds.add(mail.id)
+                val flags = LocalFlags(type = mail.type)
+                expectedById[mail.id] = flags
+                recordPending(mail.id, flags)
+            }
+        }
+        if (changedIds.isEmpty()) return
+        enqueueWrite {
+            try {
+                store.persistMailTypes(changedIds, type)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailSync", "persist_type ${error.javaClass.simpleName}: ${error.message}")
+                rollbackPending(expectedById, restoreCatalog = false)
+            }
+        }
+    }
+
+    private fun persistTagAddition(previous: MailboxSession, next: MailboxSession, rawName: String) {
+        if (showingSamples) return
+        val previousById = previous.mails.indexById()
+        val changedIds = ArrayList<String>()
+        val expectedById = HashMap<String, LocalFlags>()
+        for (mail in next.mails) {
+            if (previousById[mail.id]?.tagNames != mail.tagNames) {
+                changedIds.add(mail.id)
+                val flags = LocalFlags(tagNames = mail.tagNames)
+                expectedById[mail.id] = flags
+                recordPending(mail.id, flags)
+            }
+        }
+        if (changedIds.isEmpty()) return
+        enqueueWrite {
+            val committed = try {
+                store.persistManualTag(changedIds, rawName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("AinsmailSync", "persist_tag ${error.javaClass.simpleName}: ${error.message}")
+                false
+            }
+            if (!committed) rollbackPending(expectedById, restoreCatalog = true)
+        }
+    }
+
+    private fun enqueueWrite(task: suspend () -> Unit) {
+        writeQueue.trySend(task)
+    }
+
+    private fun rollbackPending(
+        expectedById: Map<String, LocalFlags>,
+        restoreCatalog: Boolean,
+    ) {
+        viewModelScope.launch {
+            if (showingSamples) return@launch
+            for ((id, failed) in expectedById) {
+                val current = pendingLocal[id] ?: continue
+                val remaining = current.withoutMatching(failed)
+                if (remaining.isEmpty) pendingLocal.remove(id) else pendingLocal[id] = remaining
+            }
+            if (restoreCatalog) {
+                lastDbCatalog?.let { onDatabaseCatalog(it) }
+            }
+            lastDbMails?.let { onDatabaseMails(it) }
+        }
+    }
+
+    private fun recordPending(id: String, update: LocalFlags) {
+        val existing = pendingLocal[id]
+        pendingLocal[id] = if (existing == null) update else existing.mergedWith(update)
+    }
+
+    override fun onCleared() {
+        writeQueue.close()
+        super.onCleared()
     }
 
     private fun publish(previous: MailboxSession, restyleRows: Boolean = false) {
@@ -438,7 +710,20 @@ class MailboxViewModel(
             null
         }
         rowMinute = now / 60_000L
-        val projected = project(session, now, chrome.accounts, reuse, badgeStyle, weekDateStyle)
+        val showClassifyingEnabled = showingSamples || classifyState.active
+        val parkedClassifyingIds = if (showingSamples) emptySet() else classifyState.parkedMailIds
+        val autoClassifyLimit = if (showingSamples) 0 else classifyState.autoClassifyLimit
+        val projected = project(
+            session = session,
+            now = now,
+            previousAccounts = chrome.accounts,
+            reuse = reuse,
+            badgeStyle = badgeStyle,
+            weekDate = weekDateStyle,
+            showClassifyingEnabled = showClassifyingEnabled,
+            parkedClassifyingIds = parkedClassifyingIds,
+            autoClassifyLimit = autoClassifyLimit,
+        )
         if (projected.chrome != chrome) chrome = projected.chrome
         if (projected.list != list) list = projected.list
         val nextPlace = MailboxPlace(session.scope, session.section)
@@ -455,18 +740,17 @@ class MailboxViewModel(
     }
 
     companion object {
+        private const val SNAPSHOT_COALESCE_MS = 100L
+
         fun factory(
             accounts: List<Account>,
             mails: List<Mail>,
             catalog: TagCatalog,
             book: AccountBook,
-            observeMails: () -> Flow<List<Mail>>,
-            syncAccounts: suspend (List<String>) -> InitialSyncResult,
-            watchScope: suspend (List<String>, Section, (MailboxSyncHint) -> Unit) -> Unit,
-            pushSeen: suspend (List<String>) -> Unit,
-            persistMails: suspend (List<Mail>) -> Unit,
-            forgetAccounts: suspend (List<String>) -> Unit,
+            store: MailboxStorePort,
+            sync: MailboxSyncPort,
             bodyWash: BodyWash,
+            classifyPort: MailClassifyPort,
             display: DisplayPreferences,
             io: CoroutineDispatcher,
         ): ViewModelProvider.Factory {
@@ -478,13 +762,10 @@ class MailboxViewModel(
                         mails,
                         catalog,
                         book,
-                        observeMails,
-                        syncAccounts,
-                        watchScope,
-                        pushSeen,
-                        persistMails,
-                        forgetAccounts,
+                        store,
+                        sync,
                         bodyWash,
+                        classifyPort,
                         display,
                         io,
                     ) as T
@@ -492,4 +773,10 @@ class MailboxViewModel(
             }
         }
     }
+}
+
+private fun List<Mail>.indexById(): Map<String, Mail> {
+    val map = HashMap<String, Mail>(size * 2)
+    for (mail in this) map.putIfAbsent(mail.id, mail)
+    return map
 }

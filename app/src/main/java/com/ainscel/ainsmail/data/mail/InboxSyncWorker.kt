@@ -8,11 +8,9 @@ import androidx.work.Constraints
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.ainscel.ainsmail.security.AccountBook
+import com.ainscel.ainsmail.data.AppGraph
 import com.ainscel.ainsmail.security.AccountDirectory
-import com.ainscel.ainsmail.security.SecretStore
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.Dispatchers
 
 private const val INBOX_SYNC_WORK = "ainsmail-inbox-incremental"
 
@@ -23,14 +21,14 @@ class InboxSyncWorker(
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         if (MailSyncGate.foreground) return Result.success()
-        val secrets = SecretStore(applicationContext)
-        val book = AccountBook(applicationContext, secrets)
-        book.load()
-        val ready = book.directory.value as? AccountDirectory.Ready ?: return Result.success()
-        if (ready.accounts.isEmpty()) return Result.success()
-        val store = MailLocalStore(applicationContext, Dispatchers.IO)
-        val live = MailLiveSync(book, store, Dispatchers.IO)
-        live.syncInboxes(ready.accounts.map { it.id })
+        val graph = AppGraph.shared(applicationContext)
+        graph.book.load()
+        val ready = graph.book.directory.value as? AccountDirectory.Ready ?: return Result.success()
+        if (ready.accounts.isEmpty()) {
+            graph.mailStore.sweepTagCatalog()
+            return Result.success()
+        }
+        graph.liveSync.syncInboxes(ready.accounts.map { it.id })
         return Result.success()
     }
 }

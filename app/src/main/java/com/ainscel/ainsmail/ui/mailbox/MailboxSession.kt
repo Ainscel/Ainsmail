@@ -1,6 +1,7 @@
 package com.ainscel.ainsmail.ui.mailbox
 
 import com.ainscel.ainsmail.model.Account
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
@@ -25,11 +26,12 @@ sealed interface Notice {
 
     data class Deleted(override val id: Long) : Notice
     data class Archived(override val id: Long) : Notice
-    data class TagLimit(override val id: Long) : Notice
-    data class TagNeedsType(override val id: Long) : Notice
-    data class TagMixedTypes(override val id: Long) : Notice
     data class NeedsReauth(override val id: Long, val accountId: String) : Notice
     data class SyncFailed(override val id: Long) : Notice
+    data class ClassificationHalted(
+        override val id: Long,
+        val reason: HaltReason,
+    ) : Notice
 
     val canUndo: Boolean
         get() = this is Deleted || this is Archived

@@ -21,6 +21,7 @@ import androidx.navigation3.ui.NavDisplay
 import com.ainscel.ainsmail.ui.detail.EmptyDetail
 import com.ainscel.ainsmail.ui.settings.SettingsPaneEmpty
 import com.ainscel.ainsmail.ui.shell.LocalDetailHandlesBack
+import com.ainscel.ainsmail.ui.shell.PageSurface
 import com.ainscel.ainsmail.ui.shell.SplitLayout
 
 /** 左栏还没有右栏内容时，右侧画哪一种空状态。 */
@@ -111,9 +112,11 @@ private data class TwoPaneScene(
             detail {
                 CompositionLocalProvider(LocalDetailHandlesBack provides false) {
                     if (secondary == null) {
-                        when (TwoPaneStrategy.emptyOf(primary)) {
-                            PrimaryEmpty.Settings -> SettingsPaneEmpty()
-                            PrimaryEmpty.Detail -> EmptyDetail()
+                        PageSurface {
+                            when (TwoPaneStrategy.emptyOf(primary)) {
+                                PrimaryEmpty.Settings -> SettingsPaneEmpty()
+                                PrimaryEmpty.Detail -> EmptyDetail()
+                            }
                         }
                     } else {
                         secondary.Content()

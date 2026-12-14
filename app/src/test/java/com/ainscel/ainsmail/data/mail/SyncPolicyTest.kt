@@ -54,7 +54,7 @@ class SyncPolicyTest {
     }
 
     @Test
-    fun rebuiltArchiveStaysOutOfInbox() {
+    fun rebuiltArchiveAndClassificationStayIntact() {
         val incoming = header(uid = 9L, messageId = "m1", unread = true)
         val old = header(
             uid = 3L,
@@ -62,6 +62,9 @@ class SyncPolicyTest {
             unread = false,
             archived = true,
             seenPending = true,
+            typeName = "Important",
+            tagNamesCsv = encodeTagNames(listOf("AI", "同事")),
+            classificationState = CLASSIFICATION_MODEL,
         )
         val result = reapplyPreserved(listOf(incoming), listOf(old.toPreserved()))
         val row = result.synced.single()
@@ -71,8 +74,22 @@ class SyncPolicyTest {
         assertTrue(row.archived)
         assertFalse(row.unread)
         assertTrue(row.seenPending)
+        assertEquals("Important", row.typeName)
+        assertEquals(listOf("AI", "同事"), mail.tagNames)
+        assertEquals(CLASSIFICATION_MODEL, row.classificationState)
         assertFalse(mail.inSection(Section.Inbox))
         assertTrue(mail.inSection(Section.Archive))
+    }
+
+    @Test
+    fun missingMessageIdStillUsesHeaderFallback() {
+        val incoming = header(uid = 8L, messageId = "")
+        val old = header(uid = 2L, messageId = "", unread = false, archived = true)
+        val result = reapplyPreserved(listOf(incoming), listOf(old.toPreserved()))
+
+        assertTrue(result.kept.isEmpty())
+        assertTrue(result.synced.single().archived)
+        assertFalse(result.synced.single().unread)
     }
 
     @Test
@@ -115,6 +132,9 @@ class SyncPolicyTest {
         unread: Boolean = true,
         archived: Boolean = false,
         seenPending: Boolean = false,
+        typeName: String? = null,
+        tagNamesCsv: String = "",
+        classificationState: Int = CLASSIFICATION_NONE,
     ) = MailHeaderEntity(
         id = "a1:Inbox:$uid",
         accountId = "a1",
@@ -130,7 +150,10 @@ class SyncPolicyTest {
         unread = unread,
         hasAttachment = false,
         archived = archived,
+        typeName = typeName,
+        tagNamesCsv = tagNamesCsv,
         messageId = messageId,
         seenPending = seenPending,
+        classificationState = classificationState,
     )
 }

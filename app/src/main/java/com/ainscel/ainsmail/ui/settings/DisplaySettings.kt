@@ -18,15 +18,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ainscel.ainsmail.R
 import com.ainscel.ainsmail.model.AccountBadgeStyle
+import com.ainscel.ainsmail.model.RemoteImageStyle
 import com.ainscel.ainsmail.model.WeekDateStyle
 
-/** 显示栏目。偏好只影响列表呈现，不收信。 */
+/** 显示栏目。控制列表与正文呈现偏好。 */
 @Composable
 fun DisplaySettings(
     badgeStyle: AccountBadgeStyle,
     onBadge: (AccountBadgeStyle) -> Unit,
     weekDate: WeekDateStyle,
     onWeekDate: (WeekDateStyle) -> Unit,
+    remoteImages: RemoteImageStyle,
+    onRemoteImages: (RemoteImageStyle) -> Unit,
     title: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -53,6 +56,15 @@ fun DisplaySettings(
                 selected = weekDate,
                 labelOf = { stringResource(it.label) },
                 onSelect = onWeekDate,
+                modifier = Modifier.padding(top = 20.dp),
+            )
+            ChoiceGroup(
+                title = stringResource(R.string.settings_remote_images),
+                hint = stringResource(R.string.settings_remote_images_hint),
+                options = RemoteImageStyle.entries,
+                selected = remoteImages,
+                labelOf = { stringResource(it.label) },
+                onSelect = onRemoteImages,
                 modifier = Modifier.padding(top = 20.dp),
             )
         }
@@ -110,4 +122,10 @@ private val WeekDateStyle.label: Int
     get() = when (this) {
         WeekDateStyle.Date -> R.string.settings_week_date_calendar
         WeekDateStyle.Relative -> R.string.settings_week_date_relative
+    }
+
+private val RemoteImageStyle.label: Int
+    get() = when (this) {
+        RemoteImageStyle.Block -> R.string.settings_remote_images_block
+        RemoteImageStyle.AutoLoad -> R.string.settings_remote_images_auto
     }

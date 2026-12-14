@@ -6,12 +6,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.res.stringResource
 import com.ainscel.ainsmail.R
+import com.ainscel.ainsmail.model.HaltReason
 import com.ainscel.ainsmail.ui.mailbox.Notice
 
 /** 本期还没有行为的入口。只在界面上说明，不进邮箱归约。 */
 enum class UnavailableKind {
     Group,
-    OriginalLayout,
     Edit,
 }
 
@@ -45,11 +45,14 @@ internal fun MailboxNoticeEffect(
 private fun Notice.text(): String = when (this) {
     is Notice.Deleted -> stringResource(R.string.list_deleted)
     is Notice.Archived -> stringResource(R.string.list_archived)
-    is Notice.TagLimit -> stringResource(R.string.list_tag_limit)
-    is Notice.TagNeedsType -> stringResource(R.string.list_tag_needs_type)
-    is Notice.TagMixedTypes -> stringResource(R.string.list_tag_mixed_types)
     is Notice.NeedsReauth -> stringResource(R.string.sync_needs_reauth)
     is Notice.SyncFailed -> stringResource(R.string.sync_failed)
+    is Notice.ClassificationHalted -> when (reason) {
+        HaltReason.AuthInvalid -> stringResource(R.string.classify_halt_auth)
+        HaltReason.InsufficientBalance -> stringResource(R.string.classify_halt_balance)
+        HaltReason.BadModel -> stringResource(R.string.classify_halt_model)
+        HaltReason.MissingApiKey -> stringResource(R.string.settings_tags_ai_no_key)
+    }
 }
 
 @Composable
@@ -69,6 +72,5 @@ internal fun UnavailableHintEffect(
 @Composable
 private fun UnavailableHint.text(): String = when (kind) {
     UnavailableKind.Group -> stringResource(R.string.account_add_group_pending)
-    UnavailableKind.OriginalLayout -> stringResource(R.string.detail_original_pending)
     UnavailableKind.Edit -> stringResource(R.string.detail_edit_pending)
 }

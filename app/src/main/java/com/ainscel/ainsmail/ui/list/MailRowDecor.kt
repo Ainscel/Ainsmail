@@ -18,6 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -108,13 +110,21 @@ internal fun TagChip(tag: TagChipUi) {
     val shape = RoundedCornerShape(4.dp)
     val border = if (tag.pool == TagPool.Pending) {
         Modifier.drawBehind {
+            val stroke = 1.dp.toPx()
+            val half = stroke / 2f
+            val radius = (4.dp.toPx() - half).coerceAtLeast(0f)
             drawRoundRect(
                 color = color,
+                topLeft = Offset(half, half),
+                size = Size(
+                    (size.width - stroke).coerceAtLeast(0f),
+                    (size.height - stroke).coerceAtLeast(0f),
+                ),
                 style = Stroke(
-                    width = 1.dp.toPx(),
+                    width = stroke,
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 5f)),
                 ),
-                cornerRadius = CornerRadius(4.dp.toPx()),
+                cornerRadius = CornerRadius(radius),
             )
         }
     } else {
@@ -123,12 +133,12 @@ internal fun TagChip(tag: TagChipUi) {
     Text(
         text = tag.name,
         modifier = Modifier
-            .padding(start = 4.dp)
-            .then(border)
             .background(color.copy(alpha = if (tag.pool == TagPool.Pending) 0f else 0.08f), shape)
+            .then(border)
             .padding(horizontal = 6.dp, vertical = 1.dp),
         color = color,
         style = MaterialTheme.typography.labelSmall,
         maxLines = 1,
+        softWrap = false,
     )
 }

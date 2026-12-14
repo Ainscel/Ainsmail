@@ -5,6 +5,7 @@ import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.TagCatalog
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,37 +17,34 @@ class TimeBucketTest {
     private val zone = ZoneId.of("Asia/Shanghai")
 
     @Test
-    fun thisWeekIsMondayThroughSundayAndMayCrossMonth() {
-        // 2026-12-02 是周三，这一周是 11-30（周一）到 12-06（周日）。
-        val today = at(2026, 12, 2, 23, 0)
-        assertEquals(TimeBucket.ThisWeek, timeBucket(at(2026, 12, 2, 0, 1), today, zone))
-        assertEquals(TimeBucket.ThisWeek, timeBucket(at(2026, 11, 30, 0, 30), today, zone))
-        assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 29, 23, 0), today, zone))
-        assertEquals("本周", TimeBucket.ThisWeek.label())
+    fun recentThreeDaysWithinSameMonthHasNoBucket() {
+        val today = at(2026, 12, 14, 15, 0)
+        assertNull(timeBucket(at(2026, 12, 14, 0, 1), today, zone))
+        assertNull(timeBucket(at(2026, 12, 13, 23, 59), today, zone))
+        assertNull(timeBucket(at(2026, 12, 12, 0, 0), today, zone))
+        assertEquals(TimeBucket.EarlierThisMonth, timeBucket(at(2026, 12, 11, 23, 59), today, zone))
+        assertEquals("本月更早", TimeBucket.EarlierThisMonth.label())
     }
 
     @Test
-    fun thisWeekMayCrossYear() {
-        // 2027-01-01 是周五，这一周从 2026-12-28（周一）开始。
-        val today = at(2027, 1, 1, 8, 0)
-        assertEquals(TimeBucket.ThisWeek, timeBucket(at(2026, 12, 28, 9, 0), today, zone))
-        assertEquals(TimeBucket.Year(2026), timeBucket(at(2026, 12, 27, 9, 0), today, zone))
+    fun yesterdayAndTwoDaysAgoInPreviousMonthBelongToPreviousMonth() {
+        // 2026-12-01 是月初：今天无分栏，昨天 11-30、前天 11-29 归「十一月」。
+        val dec1 = at(2026, 12, 1, 10, 0)
+        assertNull(timeBucket(at(2026, 12, 1, 0, 5), dec1, zone))
+        assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 30, 23, 0), dec1, zone))
+        assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 29, 23, 0), dec1, zone))
+
+        // 2026-12-02：今天、昨天在本月无分栏，前天 11-30 归「十一月」。
+        val dec2 = at(2026, 12, 2, 10, 0)
+        assertNull(timeBucket(at(2026, 12, 1, 9, 0), dec2, zone))
+        assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 30, 9, 0), dec2, zone))
     }
 
     @Test
-    fun laterThisWeekStaysInThisWeekAndNextWeekDoesNot() {
-        val today = at(2026, 11, 18, 8, 0)
-        assertEquals(TimeBucket.ThisWeek, timeBucket(at(2026, 11, 22, 9, 0), today, zone))
-        assertEquals(TimeBucket.EarlierThisMonth, timeBucket(at(2026, 11, 23, 9, 0), today, zone))
-    }
-
-    @Test
-    fun earlierThisMonthOutsideThisWeekIsEarlierThisMonth() {
-        // 2026-11-18 是周三，本周从 11-16 开始。11-15 仍是本月，但已是上一周。
-        val today = at(2026, 11, 18, 23, 0)
-        assertEquals(TimeBucket.ThisWeek, timeBucket(at(2026, 11, 16, 0, 30), today, zone))
-        assertEquals(TimeBucket.EarlierThisMonth, timeBucket(at(2026, 11, 15, 23, 0), today, zone))
-        assertEquals("一周前", TimeBucket.EarlierThisMonth.label())
+    fun previousYearYesterdayBelongsToPreviousYear() {
+        val jan1 = at(2027, 1, 1, 8, 0)
+        assertNull(timeBucket(at(2027, 1, 1, 0, 5), jan1, zone))
+        assertEquals(TimeBucket.Year(2026), timeBucket(at(2026, 12, 31, 23, 0), jan1, zone))
     }
 
     @Test
@@ -63,22 +61,15 @@ class TimeBucketTest {
     }
 
     @Test
-    fun dayJustOutsideAWeekInThePreviousMonthIsThatMonth() {
-        val today = at(2026, 12, 3, 8, 0)
-        assertEquals(TimeBucket.Month(11), timeBucket(at(2026, 11, 25, 8, 0), today, zone))
-        assertEquals("十一月", TimeBucket.Month(11).label())
-    }
-
-    @Test
     fun dividersSitAboveTheFirstMailOfEachBucket() {
         val now = at(2026, 11, 18, 9, 0)
         val session = session(
             mail("year-2024", at(2024, 3, 1, 8, 0)),
             mail("oct-late", at(2026, 10, 20, 8, 0)),
             mail("oct-early", at(2026, 10, 2, 8, 0)),
-            mail("week", at(2026, 11, 16, 8, 0)),
+            mail("recent", at(2026, 11, 16, 8, 0)),
             mail("year-2025", at(2025, 5, 1, 8, 0)),
-            mail("month-ago", at(2026, 11, 1, 8, 0)),
+            mail("earlier-month", at(2026, 11, 15, 8, 0)),
             mail("january", at(2026, 1, 3, 8, 0)),
         )
 
@@ -90,8 +81,8 @@ class TimeBucketTest {
         }
         assertEquals(
             listOf(
-                "本周", "week",
-                "一周前", "month-ago",
+                "recent",
+                "本月更早", "earlier-month",
                 "十月", "oct-late", "oct-early",
                 "一月", "january",
                 "2025年", "year-2025",
@@ -121,12 +112,12 @@ class TimeBucketTest {
     }
 
     @Test
-    fun sameMinuteReusesDividersUntilTheNextWeek() {
+    fun sameMinuteReusesDividersUntilThreeDaysPass() {
         val mail = mail("only", at(2026, 11, 16, 8, 0))
         val session = session(mail)
-        val firstNow = at(2026, 11, 22, 10, 0)
+        val firstNow = at(2026, 11, 18, 10, 0)
         val first = project(session, firstNow, zone = zone)
-        assertEquals(listOf("本周"), first.list.entries.filterIsInstance<MailListEntry.TimeDivider>().map { it.bucket.label() })
+        assertTrue(first.list.entries.filterIsInstance<MailListEntry.TimeDivider>().isEmpty())
 
         val reused = project(
             session,
@@ -136,10 +127,10 @@ class TimeBucketTest {
         )
         assertSame(first.list.entries, reused.list.entries)
 
-        val nextWeek = project(session, at(2026, 11, 23, 10, 0), zone = zone)
+        val fourthDay = project(session, at(2026, 11, 19, 10, 0), zone = zone)
         assertEquals(
-            listOf("一周前"),
-            nextWeek.list.entries.filterIsInstance<MailListEntry.TimeDivider>().map { it.bucket.label() },
+            listOf("本月更早"),
+            fourthDay.list.entries.filterIsInstance<MailListEntry.TimeDivider>().map { it.bucket.label() },
         )
     }
 

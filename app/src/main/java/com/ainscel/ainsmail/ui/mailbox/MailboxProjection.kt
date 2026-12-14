@@ -5,10 +5,12 @@ import com.ainscel.ainsmail.model.AccountBadgeStyle
 import com.ainscel.ainsmail.model.Mail
 import com.ainscel.ainsmail.model.MailType
 import com.ainscel.ainsmail.model.MailboxScope
+import com.ainscel.ainsmail.model.RemoteFolder
 import com.ainscel.ainsmail.model.Section
 import com.ainscel.ainsmail.model.WeekDateStyle
 import com.ainscel.ainsmail.model.inScope
 import com.ainscel.ainsmail.model.inSection
+import com.ainscel.ainsmail.model.TagCatalog
 import com.ainscel.ainsmail.model.TagPool
 import java.time.Instant
 import java.time.LocalDate
@@ -59,6 +61,9 @@ fun project(
     badgeStyle: AccountBadgeStyle = AccountBadgeStyle.EveryRow,
     weekDate: WeekDateStyle = WeekDateStyle.Date,
     zone: ZoneId = ZoneId.systemDefault(),
+    showClassifyingEnabled: Boolean = true,
+    parkedClassifyingIds: Set<String> = emptySet(),
+    autoClassifyLimit: Int = 0,
 ): MailboxProjection {
     val sectionMailIds: Set<String>
     val entries: List<MailListEntry>
@@ -68,7 +73,16 @@ fun project(
         entries = reuse.entries
         groups = reuse.tagGroups
     } else {
-        val built = scanRows(session, now, badgeStyle, weekDate, zone)
+        val built = scanRows(
+            session = session,
+            now = now,
+            badgeStyle = badgeStyle,
+            weekDate = weekDate,
+            zone = zone,
+            showClassifyingEnabled = showClassifyingEnabled,
+            parkedClassifyingIds = parkedClassifyingIds,
+            autoClassifyLimit = autoClassifyLimit,
+        )
         sectionMailIds = built.sectionMailIds
         entries = built.entries
         groups = tagGroups(session)
@@ -106,16 +120,40 @@ private fun scanRows(
     badgeStyle: AccountBadgeStyle,
     weekDate: WeekDateStyle,
     zone: ZoneId,
+    showClassifyingEnabled: Boolean,
+    parkedClassifyingIds: Set<String>,
+    autoClassifyLimit: Int,
 ): ScannedRows {
     val showAccount = session.scope is MailboxScope.All
     val sectionMailIds = HashSet<String>()
     val visible = ArrayList<Mail>()
+    val tagKeys = session.selectedTagKeys()
+    val needClassifyingWindow = showClassifyingEnabled &&
+        session.section == Section.Inbox &&
+        session.typeFilter == null &&
+        autoClassifyLimit > 0
+    val inboxWindowCandidates = if (needClassifyingWindow) ArrayList<Mail>() else null
+    var inboxSortedDesc = true
+    var prevInboxTime = Long.MAX_VALUE
     for (mail in session.mails) {
+        if (inboxWindowCandidates != null &&
+            mail.remoteFolder == RemoteFolder.Inbox &&
+            !mail.locallyDeleted
+        ) {
+            if (mail.timeMillis > prevInboxTime) inboxSortedDesc = false
+            prevInboxTime = mail.timeMillis
+            inboxWindowCandidates.add(mail)
+        }
         if (!mail.inScope(session.scope) || !mail.inSection(session.section)) continue
         sectionMailIds.add(mail.id)
-        if (session.matchesFilters(mail)) visible.add(mail)
+        if (session.matchesFilters(mail, tagKeys)) visible.add(mail)
     }
     if (visible.size > 1) visible.sortByDescending { it.timeMillis }
+    val classifyingWindowIds = buildClassifyingWindowIds(
+        inboxAll = inboxWindowCandidates,
+        alreadySortedDesc = inboxSortedDesc,
+        autoClassifyLimit = autoClassifyLimit,
+    )
     val accountsById = HashMap<String, Account>(session.accounts.size)
     for (account in session.accounts) accountsById.putIfAbsent(account.id, account)
     val entries = ArrayList<MailListEntry>(visible.size * 2)
@@ -125,7 +163,7 @@ private fun scanRows(
     for (mail in visible) {
         val bucket = timeBucket(mail.timeMillis, now, zone)
         if (bucket != previousBucket) {
-            entries.add(MailListEntry.TimeDivider(bucket))
+            if (bucket != null) entries.add(MailListEntry.TimeDivider(bucket))
             previousBucket = bucket
         }
         val showBadge = showAccount && when (badgeStyle) {
@@ -134,18 +172,55 @@ private fun scanRows(
             AccountBadgeStyle.SameSender ->
                 mail.accountId != previousAccountId || mail.fromName != previousFromName
         }
-        entries.add(MailListEntry.Row(toRow(session, mail, now, zone, weekDate, showBadge, accountsById)))
+        entries.add(
+            MailListEntry.Row(
+                toRow(
+                    session = session,
+                    mail = mail,
+                    now = now,
+                    zone = zone,
+                    weekDate = weekDate,
+                    showAccountBadge = showBadge,
+                    accountsById = accountsById,
+                    showClassifyingEnabled = showClassifyingEnabled,
+                    parkedClassifyingIds = parkedClassifyingIds,
+                    classifyingWindowIds = classifyingWindowIds,
+                ),
+            ),
+        )
         previousAccountId = mail.accountId
         previousFromName = mail.fromName
     }
     return ScannedRows(sectionMailIds, entries)
 }
 
-/** 按导航给出的 id 取正文展示。打开哪封信不写进会话，这里也不读列表行。 */
+/**
+ * 与数据库 `unclassifiedInboxHeadersInWindow` 同口径：
+ * 若设置了最新 N 封自动解析上限且当前收件箱（含已归档）未删邮件超过 N 封，仅前 N 封允许显示「分类中」。
+ * 源列表已降序时直接取前 N 个 id，跳过 O(N log N) 排序；返回 null 表示不限制窗口。
+ */
+private fun buildClassifyingWindowIds(
+    inboxAll: ArrayList<Mail>?,
+    alreadySortedDesc: Boolean,
+    autoClassifyLimit: Int,
+): Set<String>? {
+    if (inboxAll == null || autoClassifyLimit <= 0 || inboxAll.size <= autoClassifyLimit) return null
+    if (!alreadySortedDesc) {
+        inboxAll.sortByDescending { it.timeMillis }
+    }
+    val allowed = HashSet<String>(autoClassifyLimit * 2)
+    for (i in 0 until autoClassifyLimit) {
+        allowed.add(inboxAll[i].id)
+    }
+    return allowed
+}
+
+/** 按导航给出的 id 取正文信头展示。打开哪封信不写进会话，这里也不读列表行。 */
 fun MailboxSession.detailOf(
     id: String,
     now: Long,
     weekDate: WeekDateStyle = WeekDateStyle.Date,
+    isSample: Boolean = false,
 ): MailDetailUi? {
     val mail = mails.find { it.id == id } ?: return null
     val accountName = accounts.find { it.id == mail.accountId }?.name.orEmpty()
@@ -153,7 +228,8 @@ fun MailboxSession.detailOf(
         subject = mail.subject,
         fromName = mail.fromName,
         metaLine = "$accountName · ${formatMailTime(mail.timeMillis, now, weekDate = weekDate)}",
-        reading = DetailReading.Markdown(mail.body),
+        isSample = isSample,
+        sampleBody = if (isSample) mail.body else null,
     )
 }
 
@@ -191,6 +267,9 @@ private fun toRow(
     weekDate: WeekDateStyle,
     showAccountBadge: Boolean,
     accountsById: Map<String, Account>,
+    showClassifyingEnabled: Boolean,
+    parkedClassifyingIds: Set<String>,
+    classifyingWindowIds: Set<String>?,
 ): MailRowUi {
     val account = accountsById[mail.accountId]
     return MailRowUi(
@@ -206,13 +285,29 @@ private fun toRow(
         accountLabel = account?.let { avatarLabel(it.name) }.orEmpty(),
         accountHue = account?.let { avatarHue(it.name) } ?: 0f,
         accountAvatar = if (showAccountBadge) account?.avatarFile else null,
-        tags = mail.tagNames.asReversed().map { name ->
-            TagChipUi(name, session.catalog.poolOf(name) ?: TagPool.Pending)
-        },
-        showClassifying = session.section == Section.Inbox &&
+        tags = projectRowTags(mail.tagNames, session.catalog),
+        showClassifying = showClassifyingEnabled &&
+            session.section == Section.Inbox &&
             session.typeFilter == null &&
-            mail.type == null,
+            mail.type == null &&
+            mail.id !in parkedClassifyingIds &&
+            (classifyingWindowIds == null || mail.id in classifyingWindowIds),
     )
+}
+
+/**
+ * 左对齐标签行按池优先级从左到右排列：活跃 → 陈旧 → 待定；
+ * 同池内保持原顺序。
+ */
+private fun projectRowTags(tagNames: List<String>, catalog: TagCatalog): List<TagChipUi> {
+    if (tagNames.isEmpty()) return emptyList()
+    if (tagNames.size == 1) {
+        val name = tagNames[0]
+        return listOf(TagChipUi(name, catalog.poolOf(name) ?: TagPool.Pending))
+    }
+    return tagNames
+        .map { name -> TagChipUi(name, catalog.poolOf(name) ?: TagPool.Pending) }
+        .sortedBy { it.pool.ordinal }
 }
 
 private fun tagGroups(session: MailboxSession): List<TagGroupUi> {
@@ -231,9 +326,7 @@ fun avatarHue(name: String): Float = ((name.hashCode() and 0x7fffffff) % 360).to
 /** 中文取前两个字，拉丁字母取前两个字母。空白不算。 */
 fun avatarLabel(name: String): String = name.filter { !it.isWhitespace() }.take(2)
 
-private val WeekdayLabels = arrayOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-
-/** 把绝对时刻格式化成设备时区里的本地时间。今天只显示时分，日期从昨天开始。 */
+/** 把绝对时刻格式化成设备时区里的本地时间。今天只显示时分，相对模式下昨天、前天显示称呼，更早显示月日。 */
 fun formatMailTime(
     epochMillis: Long,
     nowMillis: Long,
@@ -245,17 +338,14 @@ fun formatMailTime(
     val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
     if (mailDate == today) return "%02d:%02d".format(moment.hour, moment.minute)
     if (weekDate == WeekDateStyle.Relative) {
-        relativeWeekLabel(mailDate, today)?.let { return it }
+        relativeDateLabel(mailDate, today)?.let { return it }
     }
     return "${moment.monthValue}月${moment.dayOfMonth}日"
 }
 
-/**
- * 昨天，以及同一自然周里更早或更晚的周几。今天不进这里。
- * 昨天即使落在上一周也用「昨天」。更早又跨周的返回空，改显示月日。
- */
-private fun relativeWeekLabel(mailDate: LocalDate, today: LocalDate): String? {
-    if (mailDate == today.minusDays(1)) return "昨天"
-    if (!sameCalendarWeek(mailDate, today)) return null
-    return WeekdayLabels[mailDate.dayOfWeek.value - 1]
+/** 昨天与前天显示相对称呼（即使跨月或跨年），其余日期显示月日。 */
+private fun relativeDateLabel(mailDate: LocalDate, today: LocalDate): String? = when (mailDate) {
+    today.minusDays(1) -> "昨天"
+    today.minusDays(2) -> "前天"
+    else -> null
 }

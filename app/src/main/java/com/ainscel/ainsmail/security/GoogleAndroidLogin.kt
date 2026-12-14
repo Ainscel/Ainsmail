@@ -1,10 +1,13 @@
 package com.ainscel.ainsmail.security
 
+import android.accounts.Account as SystemAccount
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.AccountPicker
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
@@ -18,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface GoogleSignIn {
     class Ok(
@@ -47,20 +51,20 @@ enum class GoogleSignInFailure {
 class GoogleAndroidLogin(
     private val io: CoroutineDispatcher,
 ) {
-    fun authorizationRequest(): AuthorizationRequest =
-        AuthorizationRequest.builder()
-            .setRequestedScopes(
-                listOf(
-                    Scope("openid"),
-                    Scope("email"),
-                    Scope("profile"),
-                    Scope(GMAIL_MAIL_SCOPE),
-                ),
-            )
-            .build()
+    /** 始终展示 Google 账号选择器，支持在多账号间切换或新增 Google 账号。 */
+    fun accountPickerIntent(): Intent =
+        AccountPicker.newChooseAccountIntent(
+            AccountPicker.AccountChooserOptions.Builder()
+                .setAllowableAccountsTypes(listOf(GOOGLE_ACCOUNT_TYPE))
+                .setAlwaysShowAccountPicker(true)
+                .build(),
+        )
 
-    suspend fun begin(activity: Activity): AuthorizationResult =
-        Identity.getAuthorizationClient(activity).authorize(authorizationRequest()).await()
+    fun authorizationRequest(account: SystemAccount? = null): AuthorizationRequest =
+        gmailAuthorizationRequest(account)
+
+    suspend fun begin(activity: Activity, account: SystemAccount? = null): AuthorizationResult =
+        Identity.getAuthorizationClient(activity).authorize(authorizationRequest(account)).await()
 
     fun resultFromIntent(activity: Activity, data: Intent?): AuthorizationResult =
         Identity.getAuthorizationClient(activity).getAuthorizationResultFromIntent(data)
@@ -189,14 +193,110 @@ class GoogleAndroidLogin(
         return out.toByteArray()
     }
 
-    private companion object {
-        const val HTTP_MILLIS = 20_000
-        const val MAX_TEXT = 256 * 1024
-        const val MAX_PICTURE = 2 * 1024 * 1024
+    companion object {
+        const val GOOGLE_ACCOUNT_TYPE = "com.google"
+        private const val HTTP_MILLIS = 20_000
+        private const val MAX_TEXT = 256 * 1024
+        private const val MAX_PICTURE = 2 * 1024 * 1024
     }
 }
 
 private class AuthHttp : Exception()
+
+/** Play 静默续期结果。不暴露访问令牌原文到 [toString]。 */
+sealed interface GmailSilentRefresh {
+    class Ok(
+        val accessToken: String,
+        val expiresAtEpochMs: Long,
+    ) : GmailSilentRefresh {
+        override fun toString(): String = "GmailSilentRefresh.Ok"
+    }
+
+    /** Play 要求用户交互（如撤权、改密或缺少权限），需提示重新登录。 */
+    data object NeedsInteraction : GmailSilentRefresh
+
+    /** 网络、超时或 Play 临时故障，不得误判为登录失效。 */
+    data class TransientFailure(val reason: String) : GmailSilentRefresh
+}
+
+internal fun gmailAuthorizationRequest(account: SystemAccount? = null): AuthorizationRequest =
+    AuthorizationRequest.builder()
+        .setRequestedScopes(
+            listOf(
+                Scope("openid"),
+                Scope("email"),
+                Scope("profile"),
+                Scope(GMAIL_MAIL_SCOPE),
+            ),
+        )
+        .apply { if (account != null) setAccount(account) }
+        .build()
+
+/**
+ * 向 Google Play 服务发起一次无弹窗静默授权，换取新的短期访问令牌。
+ * 支持传 Application Context，前台同步与后台定时任务均可复用。
+ */
+suspend fun authorizeGmailSilently(
+    context: Context,
+    email: String,
+    nowEpochMs: () -> Long = System::currentTimeMillis,
+): GmailSilentRefresh {
+    val request = gmailAuthorizationRequest(SystemAccount(email, GoogleAndroidLogin.GOOGLE_ACCOUNT_TYPE))
+    return try {
+        val result = withTimeoutOrNull(SILENT_AUTH_TIMEOUT_MS) {
+            Identity.getAuthorizationClient(context.applicationContext)
+                .authorize(request)
+                .await()
+        } ?: run {
+            LoginLog.w("silent_refresh", "timeout")
+            return GmailSilentRefresh.TransientFailure("timeout")
+        }
+        if (result.hasResolution()) {
+            LoginLog.w("silent_refresh", "needs_resolution")
+            return GmailSilentRefresh.NeedsInteraction
+        }
+        val granted = result.grantedScopes.map { it.toString() }
+        if (granted.none { it.contains("mail.google.com") }) {
+            LoginLog.w("silent_refresh", "scope_missing")
+            return GmailSilentRefresh.NeedsInteraction
+        }
+        val token = result.accessToken?.trim().orEmpty()
+        if (token.isEmpty()) {
+            LoginLog.w("silent_refresh", "empty_token")
+            return GmailSilentRefresh.NeedsInteraction
+        }
+        GmailSilentRefresh.Ok(
+            accessToken = token,
+            expiresAtEpochMs = nowEpochMs() + GOOGLE_ACCESS_TOKEN_TTL_MS,
+        )
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (api: ApiException) {
+        LoginLog.w("silent_refresh", "api_status=${api.statusCode}")
+        if (api.isReauthRequiredStatus()) {
+            GmailSilentRefresh.NeedsInteraction
+        } else {
+            GmailSilentRefresh.TransientFailure("api_${api.statusCode}")
+        }
+    } catch (_: GoogleTaskCanceled) {
+        LoginLog.w("silent_refresh", "task_canceled")
+        GmailSilentRefresh.TransientFailure("task_canceled")
+    } catch (error: Exception) {
+        LoginLog.w("silent_refresh", error.javaClass.simpleName)
+        GmailSilentRefresh.TransientFailure(error.javaClass.simpleName)
+    }
+}
+
+private fun ApiException.isReauthRequiredStatus(): Boolean = when (statusCode) {
+    CommonStatusCodes.SIGN_IN_REQUIRED,
+    CommonStatusCodes.INVALID_ACCOUNT,
+    CommonStatusCodes.RESOLUTION_REQUIRED,
+    CommonStatusCodes.CANCELED,
+    -> true
+    else -> false
+}
+
+private const val SILENT_AUTH_TIMEOUT_MS = 15_000L
 
 /** Play / GMS 取消与超时统一映射；登录 VM 与 complete 共用。 */
 fun ApiException.toGoogleSignInFailure(): GoogleSignInFailure = when (statusCode) {
